@@ -4,6 +4,8 @@ Meta's Muse Glimmer 1.5 30B (Apache-2.0): text, images and video, with Meta's DF
 
 ## Pack
 
+For a single text session with a compact pack, see [EXL3 weights, host KV and DFlash-2](museglimmer-exl3.md).
+
 `Muse-Glimmer-1.5-30B-NVFP4.basalt` ([Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt), 17.98 GiB),
 or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafter) with `tools/convert/convert.py
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision

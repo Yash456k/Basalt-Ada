@@ -267,6 +267,12 @@ int main(int argc, char** argv) {
         const auto p = lossy_of(*m, {"--prompt-tight-staging"});
         check(p.size() == 1 && p[0].flag == "--prompt-tight-staging", "mistral5 --prompt-tight-staging is lossy");
     }
+    if (const model::ModelAdapter* m = model::find_adapter("museglimmer")) {
+        check(lossy_of(*m, {}).empty(), "Muse Glimmer keeps the default prompt math");
+        const auto p = lossy_of(*m, {"--prompt-int8"});
+        check(p.size() == 1 && p[0].flag == "--prompt-int8", "Muse Glimmer reports opt-in prompt rounding");
+        check(!model::find_flag("--prompt-int8", "mistral5"), "other adapters do not take --prompt-int8");
+    }
     check(model::find_flag("--route-prior", "qwen35") == nullptr && model::find_flag("--route-prior", "hy4flash") != nullptr,
           "a dense model does not take the routing flags");
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
@@ -325,7 +331,7 @@ int main(int argc, char** argv) {
         {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
-        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4", "zha"}, {"zha"}},
+        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4", "nvfp4-int8", "zha"}, {"nvfp4-int8", "zha"}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;

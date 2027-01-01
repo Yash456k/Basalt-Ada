@@ -10,9 +10,6 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-
-
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -353,7 +350,7 @@ void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int w
 
 void ablate_sublayer(float* y, const float* dir, float scale, int rows, int width, void* stream) {
     if (rows <= 0 || !dir || scale == 0.0f) return;
-    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer ablate_sublayer: a row wider than 8192");
+    if (width > kHeld * kThreads) basalt::throw_invalid("museglimmer ablate_sublayer: a row wider than 8192");
     bk::launch_pdl(ablate_sublayer_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, y, dir, scale,
                    width);
     check("ablate_sublayer");

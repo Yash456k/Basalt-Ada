@@ -15,6 +15,8 @@
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
+#include "basalt/models/museglimmer/exl3.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
@@ -34,6 +36,9 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
 inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
+inline bool use_prompt_int8(const Geometry& g, bool enabled, bool kv_only, int rows) {
+    return enabled && g.exl3 && kv_only && rows == prompt_chunk(g);
+}
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval) {
@@ -48,7 +53,7 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.geo.native || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
+    if (!lone || (pack.geo.native && !pack.geo.exl3) || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
     return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 
@@ -107,6 +112,11 @@ struct Mat {
     int type = 45;
     float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
     bool native() const { return type != 45; }
+    bool exl3() const { return exl3_type(type); }
+    const void* host_source = nullptr;
+    void* transfer = nullptr;
+    Exl3Tail resident{};
+    const void* exl3_weight(cudaStream_t stream) const;
 };
 
 // A fixed address for each cached projection, including across replays of captured graphs.
@@ -172,6 +182,12 @@ struct LayerSlab {
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out);
 /// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
 bool mlp_formats_mixed(const Pack& pack);
+// Text and draft EXL3 matrices share one device allocation. The payload stays
+// aligned for vector loads and the whole slab pays page rounding only once.
+inline uint64_t projection_bytes(const TensorRef& t) { return (t.bytes + 255) & ~uint64_t(255); }
+inline bool in_projection_slab(const TensorRef& t) {
+    return exl3_type(t.type) && (t.name.starts_with("blk.") || t.name.starts_with("dflash."));
+}
 /// Each layer's device weight bytes after slab packing, shared by single-card planning and split accounting.
 std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack);
 /// Total device weight bytes for a single-card load before any host embedding mapping.
@@ -269,7 +285,13 @@ public:
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight
     const Geometry& geo() const { return pack_.geo; }
+    int upload_slots() const { return upload_slots_; }
+    void prefetch_down(const LayerWeights& w, int slot, cudaStream_t compute) const;
+    Mat ready_down(const LayerWeights& w, int slot, cudaStream_t compute) const;
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    bool open_token_rows(const std::string& path, std::string& err);
+    void stage_token_rows(const int32_t* ids, int rows, cudaStream_t stream, bool draft = false) const;
+    void token_rows(int rows, float* out, cudaStream_t stream, bool norm, bool draft = false) const;
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const float* output_norm() const { return output_norm_; }
@@ -281,7 +303,7 @@ public:
     int host_vmm_layers() const;
     int kv_stage_slots() const { return kv_stage_slots_; }
     bool kv_alias_prompt() const { return kv_alias_prompt_; }
-    /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
+    /// The format layer `l`'s cells take after resolving the window and global cache formats.
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
@@ -341,6 +363,7 @@ private:
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
+    model::Result stage_prefixes(uint64_t keep, bool& pressure);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -360,10 +383,33 @@ private:
     std::set<std::string> mapped_;
     uint64_t host_weight_bytes_ = 0;
     std::vector<VisionCopy> mapped_copies_;
+    struct Exl3Reorder {
+        const uint8_t* src;
+        void* host;
+        int type, k, rows;
+    };
+    std::vector<Exl3Reorder> reorder_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
+    // The mapped table is read by the host. A captured graph sees fixed device addresses.
+    struct TokenStage {
+        uint16_t* pinned = nullptr;
+        cudaEvent_t copied = nullptr;
+    };
+    static constexpr int kTokenSlots = 3;
+    TokenStage token_stages_[kTokenSlots];
+    mutable unsigned next_token_stage_ = 0;
+    platform::MappedFile token_map_;
+    uint16_t* token_input_ = nullptr;
+    uint16_t* draft_input_ = nullptr;
+    cudaStream_t weight_stream_ = nullptr;
+    cudaEvent_t weight_free_[2]{}, weight_ready_[2]{};
+    void* transfer_slots_[2]{};
+    int upload_slots_ = 0;
+    uint8_t* projection_slab_ = nullptr;
+    size_t slab_remaining_ = 0;
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
@@ -395,11 +441,28 @@ private:
     uint64_t card_spare_ = 0;
 };
 
+// Only single-session EXL3 uses this queue. The DMA stream writes each slot
+// after its last product. The consumer joins it before reading. Prompt
+// chunks and decode windows both use this pipeline.
+class DownUploads {
+public:
+    DownUploads(const MuseGlimmerModel& m, cudaStream_t st, int first, int end);
+    Mat down(const LayerWeights& w) const;
+    void consumed(const LayerWeights& w);
+
+private:
+    void queue(int slot);
+    const MuseGlimmerModel& m_;
+    cudaStream_t st_;
+    int next_, end_, slots_, slot_ = 0;
+};
+
 /// The embedding's rows of `tokens` (device) into `out` [rows][n_embd], normed without a weight unless `norm` is false
 /// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
+    if (g.exl3) return m.token_rows(rows, out, static_cast<cudaStream_t>(stream), norm);
     if (em.native()) embedding_rows(em, tokens, rows, g.rms_eps, out, static_cast<cudaStream_t>(stream), norm);
     else if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
@@ -423,9 +486,13 @@ uint64_t conversation_budget(const Pack& pack, int64_t context, KvType kv, int s
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
                       bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
                       bool text_split = false, bool split = false);
-/// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
-/// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+/// Keep a saved prefix readable while a prompt chunk and any uncommitted drafts land in the ring.
+inline int checkpoint_lag(const Geometry& g) { return g.exl3 ? prompt_chunk(g) : kChunk; }
+inline int64_t ring_cells(const Geometry& g) {
+    // A key tile (32 or 48 rows) must never straddle the wrap.
+    const int extra = checkpoint_lag(g) + (g.exl3 ? kBatchRows : 0);
+    return ((int64_t) g.window + extra + 95) / 96 * 96;
+}
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
 inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 /// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
@@ -441,9 +508,18 @@ inline uint64_t prefetch_room(const Geometry& g, KvType kv, int64_t cells, uint6
 /// at most half of them (plan() holds them to it), and `room` (vision_room) comes on top. plan() and --gpu-plan size the
 /// layers they keep with it, so that both keep the same ones.
 inline uint64_t least_spare(uint64_t asked, bool vision, uint64_t room) { return asked - (vision ? asked / 2 : 0) + room; }
-/// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
+// A single EXL3 session can borrow the idle prompt output planes. Reserve
+// space for a verification window that starts at the end of one bucket.
+constexpr int64_t kHostBucket = 16384;
+inline bool bounded_host_kv(const Geometry& g, KvType kv) {
+    return g.exl3 && kv == KvType::N4I8;
+}
+inline int64_t host_stage_cells(const Geometry& g, int64_t context, KvType kv) {
+    return bounded_host_kv(g, kv) ? std::min(context, kHostBucket + kBatchRows) : context;
+}
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
-    if (kv != KvType::I8 || context <= 0) return 0;
+    if ((kv != KvType::I8 && !bounded_host_kv(g, kv)) || context <= 0) return 0;
+    context = host_stage_cells(g, context, kv);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b;
@@ -477,6 +553,14 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
 int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
+// Two MLP outputs plus their two FP16 input transforms. Tiled attention
+// needs four transforms, which fit the same allocation.
+inline size_t exl3_work_floats(const Geometry& g, int64_t rows) {
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd;
+    const int64_t widest = std::max({E, qd, int64_t(g.n_ff), int64_t(g.draft.n_ff)});
+    return size_t(rows * (2 * widest + E));
+}
+
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
 /// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);

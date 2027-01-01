@@ -88,6 +88,17 @@ PPL ratio 1.071 +- 0.002. With `--kv nvfp4` the same rows score mean KLD 0.0538 
 97.45%, tools 0.0119 / 97.78%). The reference is in the
 [quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main).
 
+## EXL3 packs
+
+[EXL3 packs](../models/museglimmer-exl3.md) keep each projection's packed weights and scales.
+The DFlash-2 assistant uses signed INT8 products for eligible block projections. Its context updates
+and the output heads keep their usual arithmetic. The target verifies every accepted token.
+
+Two settings can change target results. `--kv nvfp4-int8` rounds the window caches to INT8 and
+the global caches to NVFP4. `--prompt-int8` rounds eligible projections in full non-final prompt
+chunks. The decode scores above do not measure either setting. Measuring prompt rounding requires
+reading a full chunk before the scored continuation.
+
 ## STQ packs
 
 Community [dense STQ-Trellis (`PAIR1`) packs](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt)

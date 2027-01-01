@@ -47,15 +47,19 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// The cache format. F16: fp16 values. F8: E4M3 values, unit scale (saturating). I8: signed 8-bit codes with an fp16
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
-/// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3 };
+/// E4M3), no tensor scale. N4 and N4I8 both store global layers in NVFP4.
+/// N4I8 is a model setting, resolved to a concrete type before invoking any kernel.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, N4I8 = 4 };
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
+    if (t == KvType::N4I8) return "nvfp4-int8";
     return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
 }
-/// The format a layer's cells take under --kv `t`: N4 is a hybrid (the sliding-window layers keep fp16), the others apply to
-/// every layer.
-constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && window ? KvType::F16 : t; }
+/// Resolve mixed formats before allocating rings or running attention.
+constexpr KvType layer_kv(KvType t, bool window) {
+    if (t == KvType::N4I8) return window ? KvType::I8 : KvType::N4;
+    return t == KvType::N4 && window ? KvType::F16 : t;
+}
 /// Bytes of one code (I8, F8) or value (F16).
 #if defined(__CUDACC__)
 __host__ __device__
@@ -70,6 +74,8 @@ constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 __host__ __device__
 #endif
 constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
+    // A model-wide format here sizes the staging planes of global layers.
+    if (t == KvType::N4I8) t = KvType::N4;
     return t == KvType::I8   ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
            : t == KvType::N4 ? ((int64_t) n_kv * (hd / 2 + hd / kKvGroup4) + 15) / 16 * 16
                              : (int64_t) n_kv * hd * kv_elem_bytes(t);
@@ -159,6 +165,10 @@ struct Attn {
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
     bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
+    // Optional space to stage complete groups of global attention chunks.
+    void* host_plane = nullptr;
+    size_t host_bytes = 0;
+    int64_t host_prefix = 0, host_limit = 0;
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -190,6 +200,7 @@ struct StageHostKv {
     StageHostMode mode = StageHostMode::Full;
     int sm_blocks = 0;        ///< 0 = default grid width
     int64_t from_cell = -1;   ///< Tail: explicit starting cell when >= 0
+    int64_t dst_first = 0;    ///< the source cell that maps to destination cell zero
 };
 void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);

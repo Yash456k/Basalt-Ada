@@ -75,6 +75,44 @@ struct Ring {
 }  // namespace
 
 int main() {
+    {
+        basalt::kernels::DraftTree tree{};
+        tree.n_nodes = 16;
+        for (int i = 1; i < 16; ++i) {
+            tree.parent[i] = i - 1;
+            tree.edge_p[i] = 0.99f;
+        }
+        check(exl3_tree_rows(tree, 16) == 16, "confident chain keeps both groups");
+        check(exl3_tree_rows(tree, 7) == 7, "short final window stays within its budget");
+        tree.edge_p[1] = 0.01f;
+        check(exl3_tree_rows(tree, 16) == 8, "weak first edge discounts all descendants");
+        tree.parent[8] = 0;
+        check(exl3_tree_rows(tree, 16) == 16, "independent branch can justify the second group");
+        tree.parent[8] = 8;
+        check(exl3_tree_rows(tree, 16) == 1, "invalid parent keeps only the anchor");
+    }
+    {
+        Geometry g;
+        g.window = 2048;
+        check(ring_cells(g) == 6144 && checkpoint_lag(g) == kChunk, "standard prompt history unchanged");
+        g.exl3 = g.native = true;
+        check(ring_cells(g) == 2400 && checkpoint_lag(g) == prompt_chunk(g), "EXL3 grid and saved history");
+        check(ring_cells(g) - g.window >= checkpoint_lag(g) + kBatchRows, "room for rejected proposals");
+        check(ring_cells(g) % 32 == 0 && ring_cells(g) % 48 == 0, "attention tile alignment");
+        g.n_kv = 2;
+        g.hd = 128;
+        check(layer_kv(KvType::N4I8, true) == KvType::I8 && layer_kv(KvType::N4I8, false) == KvType::N4,
+              "mixed global and window layer types");
+        check(cell_bytes(g, KvType::N4I8, false) == 144 && cell_bytes(g, KvType::N4I8, true) == 272,
+              "mixed cache includes per-group scales and alignment");
+        check(host_stage_cells(g, 4096, KvType::N4I8) == 4096 &&
+              host_stage_cells(g, 524288, KvType::N4I8) == kHostBucket + kBatchRows &&
+              host_stage_cells(g, 524288, KvType::N4) == 524288, "mixed host staging respects the bucket boundary");
+        check(cell_bytes(g, KvType::N4, true) == 512 && cell_bytes(g, KvType::I8, false) == 272,
+              "existing KV selections are unchanged");
+        check(kv_cell_bytes(KvType::N4I8, g.n_kv, g.hd) == 144 &&
+              prefetch_bytes(g, KvType::N4I8, 262144) == 72 * kMiB, "mixed global prefetch sizing");
+    }
     constexpr int64_t kWindow = 2048, kCells = kWindow + kBatchRows;
     {
         Ring r(kCells);

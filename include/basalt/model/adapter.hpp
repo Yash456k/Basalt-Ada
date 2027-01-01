@@ -114,6 +114,7 @@ struct LoadRequest {
     int peer_reserve_mib = 600;       ///< default reserve per peer
     bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
+    bool prompt_int8 = false;         ///< optional integer projections on eligible prompt chunks
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
@@ -322,6 +323,8 @@ public:
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
+    /// Whether a solo draft policy should occasionally measure plain one-token rounds.
+    virtual bool probe_plain_rounds() const { return true; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp). When routed_experts() is
     /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting and
     /// whole-round draft switching); otherwise GroupPolicy cuts rounds into groups and SpecPolicy toggles drafts per round.
@@ -403,6 +406,8 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// An unconstrained greedy copy can amortize streaming weights over a long exact prefix match.
+    virtual int greedy_copy_rows(int, int) const { return 0; }
     /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
     virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.

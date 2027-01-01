@@ -164,8 +164,49 @@ void write_format(int rows) {
     for (void* x : {(void*) dq, (void*) dk, (void*) dv, (void*) dout, (void*) dp, (void*) ck_, (void*) cv_, (void*) dlo, (void*) dhi}) cudaFree(x);
 }
 
+// Double accumulation over the decoded cache. Decode preserves the residual of each rounded query.
+void attention_reference(int64_t pos0, int rows, const std::vector<float>& q, const std::vector<float>& gate,
+                      const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label, bool decode = false) {
+    double max_err = 0, max_rel = 0, ref_at_max_rel = 0, sum_sq = 0, ref_sq = 0;
+    std::vector<double> s;
+    for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
+        const int64_t p = pos0 + r;
+        for (int h = 0; h < H; ++h) {
+            const int kh = h / G;
+            s.assign((size_t) (p + 1), 0.0);
+            double mx = -1e300;
+            for (int64_t j = 0; j <= p; ++j) {
+                double d = 0;
+                for (int i = 0; i < HD; ++i) {
+                    const float x = q[((size_t) r * H + h) * HD + i];
+                    d += (double) (decode ? x : __half2float(__float2half_rn(x))) * kd[(size_t) ((j * KV + kh) * HD + i)];
+                }
+                s[(size_t) j] = d;
+                mx = std::max(mx, d);
+            }
+            double l = 0;
+            for (double& t : s) l += (t = std::exp(t - mx));
+            for (int i = 0; i < HD; ++i) {
+                double o = 0;
+                for (int64_t j = 0; j <= p; ++j) o += s[(size_t) j] * vd[(size_t) ((j * KV + kh) * HD + i)];
+                const size_t at = ((size_t) r * H + h) * HD + i;
+                o = o / l / (1.0 + std::exp(-(double) gate[at]));
+                const double e = std::fabs(o - out[at]);
+                max_err = std::max(max_err, e);
+                if (o != 0 && e / std::fabs(o) > max_rel) max_rel = e / std::fabs(o), ref_at_max_rel = o;
+                sum_sq += e * e, ref_sq += o * o;
+            }
+        }
+        if (r == rows - 1) break;
+    }
+    const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
+    std::printf("  %s pos0 %lld rows %d: max abs error %.3g, max rel %.3g (ref %.3g), relative rms %.3g\n",
+                decode ? "decode" : "prompt", (long long) pos0, rows, max_err, max_rel, ref_at_max_rel, rel);
+    check(rel < (decode ? 4e-3 : 2e-3) && max_err < 2e-2, label);
+}
+
 // ---- the decode attention over a random NVFP4 cache against the same values held as fp16
-void decode(int rows, int window, int pos0) {
+void decode(int rows, int window, int pos0, bool measure) {
     constexpr int cap = 8192;
     std::mt19937 g(5 + rows + window + pos0);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -223,48 +264,67 @@ void decode(int rows, int window, int pos0) {
     check(h4 == h16, what);
     std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d window %d pos %d", rows, window, pos0);
     check(h4 == h1, what);
+    if (!window && pos0 == 5000) {
+        uint8_t* plane = nullptr;
+        const size_t bytes = 2 * 3072 * cb;
+        ck(cudaMalloc(&plane, bytes + 32));
+        ck(cudaMemset(plane, 0x7d, bytes + 32));
+        a.act = one;
+        a.host_prefix = 4096;
+        a.host_limit = cap;
+        a.host_plane = plane;
+        a.host_bytes = bytes;
+        mg::attn_decode(a, rows, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto staged = down(one, on);
+        check(staged == h4, "chunk-staged global KV matches unstaged attention");
+        std::vector<float> out(on), kd(k16.size()), vd(v16.size());
+        for (size_t i = 0; i < on; ++i) {
+            const uint32_t bits = uint32_t(staged[i]) << 16;
+            std::memcpy(&out[i], &bits, sizeof(bits));
+        }
+        for (size_t i = 0; i < kd.size(); ++i) kd[i] = __half2float(k16[i]), vd[i] = __half2float(v16[i]);
+        attention_reference(pos0, rows, q, gate, kd, vd, out, "staged decode against the double reference", true);
+        if (measure) {
+            cudaEvent_t start, stop;
+            ck(cudaEventCreate(&start));
+            ck(cudaEventCreate(&stop));
+            for (bool stage : {false, true}) {
+                a.host_plane = stage ? plane : nullptr;
+                mg::attn_decode(a, rows, nullptr);
+                ck(cudaEventRecord(start));
+                constexpr int reps = 100;
+                for (int i = 0; i < reps; ++i) mg::attn_decode(a, rows, nullptr);
+                ck(cudaEventRecord(stop));
+                ck(cudaEventSynchronize(stop));
+                float ms = 0;
+                ck(cudaEventElapsedTime(&ms, start, stop));
+                const double us = ms * 1000. / reps;
+                std::printf("  decode %s, %d rows: %.2f us, %.2f GB/s of unique KV data\n",
+                            stage ? "staged" : "direct", rows, us, 2. * cb * (pos0 + rows) / us / 1000.);
+            }
+            ck(cudaEventDestroy(start));
+            ck(cudaEventDestroy(stop));
+        }
+        const auto guard = down(plane + bytes, 32);
+        check(std::all_of(guard.begin(), guard.end(), [](uint8_t x) { return x == 0x7d; }),
+              "chunk staging stays inside the offered space");
+        const auto copied = down(plane, bytes);
+        check(std::any_of(copied.begin(), copied.end(), [](uint8_t x) { return x != 0x7d; }),
+              "global attention used the staging area");
+        ck(cudaMemset(plane, 0x7d, bytes));
+        a.host_plane = plane;
+        a.host_bytes = 2 * cb;
+        mg::attn_decode(a, rows, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto unused = down(plane, bytes);
+        check(down(one, on) == h4 && std::all_of(unused.begin(), unused.end(), [](uint8_t x) { return x == 0x7d; }),
+              "an undersized buffer falls back to direct attention");
+        ck(cudaFree(plane));
+    }
     for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
                     (void*) a16, (void*) one})
         cudaFree(t);
-}
-
-// The prompt attention against a double reference over the decoded values.
-void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const std::vector<float>& gate,
-                      const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label) {
-    double max_err = 0, max_rel = 0, ref_at_max_rel = 0, sum_sq = 0, ref_sq = 0;
-    std::vector<double> s;
-    for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
-        const int64_t p = pos0 + r;
-        for (int h = 0; h < H; ++h) {
-            const int kh = h / G;
-            s.assign((size_t) (p + 1), 0.0);
-            double mx = -1e300;
-            for (int64_t j = 0; j <= p; ++j) {
-                double d = 0;
-                for (int i = 0; i < HD; ++i)
-                    d += (double) __half2float(__float2half_rn(q[((size_t) r * H + h) * HD + i])) * kd[(size_t) ((j * KV + kh) * HD + i)];
-                s[(size_t) j] = d;
-                mx = std::max(mx, d);
-            }
-            double l = 0;
-            for (double& t : s) l += (t = std::exp(t - mx));
-            for (int i = 0; i < HD; ++i) {
-                double o = 0;
-                for (int64_t j = 0; j <= p; ++j) o += s[(size_t) j] * vd[(size_t) ((j * KV + kh) * HD + i)];
-                const size_t at = ((size_t) r * H + h) * HD + i;
-                o = o / l / (1.0 + std::exp(-(double) gate[at]));
-                const double e = std::fabs(o - out[at]);
-                max_err = std::max(max_err, e);
-                if (o != 0 && e / std::fabs(o) > max_rel) max_rel = e / std::fabs(o), ref_at_max_rel = o;
-                sum_sq += e * e, ref_sq += o * o;
-            }
-        }
-        if (r == rows - 1) break;
-    }
-    const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
-    std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, max rel %.3g (ref %.3g), relative rms %.3g\n",
-                (long long) pos0, rows, max_err, max_rel, ref_at_max_rel, rel);
-    check(rel < 2e-3 && max_err < 2e-2, label);
 }
 
 void prompt(int64_t pos0, int rows) {
@@ -295,7 +355,7 @@ void prompt(int64_t pos0, int rows) {
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     const std::vector<float> out = down(dout, q.size());
-    prompt_reference(pos0, rows, q, gate, kd, vd, out, "prompt NVFP4 against the double reference");
+    attention_reference(pos0, rows, q, gate, kd, vd, out, "prompt NVFP4 against the double reference");
     for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
 }
 
@@ -480,7 +540,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
             return values;
         };
         std::snprintf(what, sizeof what, "%s, %s against the double reference", label, kind);
-        prompt_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, what);
+        attention_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, what);
     }
     if (window == 0) {   // the chunk in two parts
         const int64_t cut = rows * 3 / 8, row_f = H * HD;
@@ -569,7 +629,7 @@ int main(int argc, char** argv) {
     for (int rows : {1, 7, 40}) write_format(rows);
     for (int rows : {1, 3, 4, 16})
         for (int window : {2048, 0})
-            for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
+            for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0, argc > 1 && std::string(argv[1]) == "--bench-decode");
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);

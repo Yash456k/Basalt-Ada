@@ -13,6 +13,8 @@
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/model/flags.hpp"
+#include "basalt/model/flag_table.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -39,16 +41,30 @@ int main(int argc, char** argv) {
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     check(a != nullptr, "make_adapter() returns an adapter");
     if (!a) return 1;
+    {
+        program::CommonOptions options;
+        model::FlagRow row{};
+        int cursor = 0, rc = 0;
+        model::FlagArgs args(0, nullptr, cursor);
+        check(!options.prompt_int8, "default prefill keeps target precision");
+        row.id = model::Flag::prompt_int8;
+        model::FlagValue on{};
+        check(a->apply_flag(row, on, args, options, rc) && rc == 0 && options.prompt_int8, "opt-in INT8 prefill");
+        options.kv = "int8";
+        check(!a->finish_flags(options).has_value() && options.lossy.size() == 1 &&
+              options.lossy[0].flag == "--prompt-int8", "approximate prefill is reported");
+    }
     check(std::strcmp(a->arch(), mg::kArch) == 0, "the adapter answers for museglimmer");
     check(std::strcmp(a->pretokenizer().name, "museglimmer") == 0 && a->pretokenizer().ignore_merges,
           "its own split, ignoring merges as the release's tokenizer.json sets it");
     const program::GpuModes m = a->gpu_modes();
     check(m.peer == 0 && m.split == 8 && m.tensor == 0 && m.split_main_first, "a split over up to 8 cards, the main card first");
     const model::KvFormats kf = a->kv_formats();
-    check(kf.size() == 5 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
+    check(kf.size() == 6 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
               std::strcmp(kf[2].name, "int8") == 0 && std::strcmp(kf[3].name, "nvfp4") == 0 &&
-              std::strcmp(kf[4].name, "zha") == 0,
-          "fp16 by default, fp8, int8, nvfp4 or the experimental zha on --kv");
+              std::strcmp(kf[4].name, "nvfp4-int8") == 0 && kf[4].experimental &&
+              std::strcmp(kf[5].name, "zha") == 0 && kf[5].experimental,
+          "the KV formats keep fp16 first and mark both experiments");
     const model::TokenNames n = a->token_names();
     check(n.eos.size() == 2 && n.eos[0] == "<|eot|>" && n.eos[1] == "<|end_of_text|>", "a reply ends on <|eot|>, not <|eom|>");
     check(n.turn == "<|start|>" && n.reply_role == "assistant" && n.system_role == "system", "the Atem turn and roles");
@@ -71,6 +87,8 @@ int main(int argc, char** argv) {
         check(!a->finish_flags(o).has_value() && o.spec == 0, "--spec 16 without a drafter turns off");
         o.kv = "nvfp4";
         check(!a->finish_flags(o).has_value() && o.kv == "nvfp4", "--kv nvfp4 is taken");
+        o.kv = "nvfp4-int8";
+        check(!a->finish_flags(o).has_value() && o.kv == "nvfp4-int8", "the mixed KV format is accepted");
         o.kv = "k8v5";
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;
@@ -325,7 +343,17 @@ int main(int argc, char** argv) {
             std::printf("FAIL: %s\n", load_error.c_str());
             return 1;
         }
-        if (!real.mx8) {
+        if (real.geo.exl3) {
+            const auto* table = real.find("token_embd.weight");
+            check(table && table->type == mg::kTypeBF16 && table->bytes == 2ull * real.geo.n_vocab * real.geo.n_embd,
+                  "EXL3 pack contains the BF16 token table");
+            for (int l = 0; l < real.geo.n_layers; ++l) {
+                const auto* down = real.find("blk." + std::to_string(l) + ".ffn_down.weight");
+                check(down && mg::exl3_type(down->type) &&
+                      down->bytes == mg::exl3_bytes(down->type, real.geo.n_ff, real.geo.n_embd),
+                      "EXL3 down projection has both scale vectors and the packed tiles");
+            }
+        } else if (!real.mx8 && !real.geo.native) {
             uint64_t separate = 0, packed = 0;
             for (int l = 0; l < real.geo.n_layers; ++l) {
                 mg::LayerSlab slab;
@@ -357,11 +385,17 @@ int main(int argc, char** argv) {
             const model::ModelDesc d = mg::describe_meta(gg);
             check(d.arch == "museglimmer" && d.n_layers == 52 && d.n_embd == 6656 && d.n_vocab == 202048,
                   "the pack's geometry: 52 layers, 6656 wide, 202048 tokens");
-            const int block = gg.get("museglimmer.dflash.block_size") ? 16 : 0;
+            const int block = real.geo.draft.block;
+            const int automatic = real.geo.native ? 0 : block;
             program::CommonOptions o;
             o.model = pack;
-            check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,
-                  "a pack with the drafter runs windows of its block (16) by default, one without plain decode");
+            check(!a->finish_flags(o).has_value() && o.spec == automatic && a->planned_spec(o) == automatic,
+                  "automatic drafting follows the pack format");
+            if (block) {
+                o.spec_given = true;
+                o.spec = block;
+                check(!a->finish_flags(o) && a->planned_spec(o) == block, "explicit drafting uses the packed block");
+            }
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

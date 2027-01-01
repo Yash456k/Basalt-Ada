@@ -153,11 +153,7 @@ void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, co
         return;
     }
     std::string err;
-    bool ok = gr.graph.valid();
-    if (!ok && gr.graph.begin(stream_, err)) {
-        body();
-        ok = gr.graph.end(stream_, err);
-    }
+    const bool ok = gr.graph.valid() || capture_pass(gr.graph, stream_, body, err);
     if (ok && gr.graph.launch(stream_, err)) return;
     (void) cudaGetLastError();
     basalt::log::warn("basalt museglimmer", "no graph for the drafter's pass of %d rows, launched direct: %s", rows, err.c_str());
@@ -193,11 +189,11 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {model::Status::Error, "museglimmer: the drafter failed"};
     }
     if (ds.tree_ready) {
-        // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
-        // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify
-        // reports the kept path's length, as deep as the tree goes
+        // A best-first prefix is itself a valid tree. Mark it with 2.0 so
+        // the serving loop offers every selected node to the target.
         const bk::DraftTree& tr = *ds.tree_h;
-        n = std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1;
+        const int rows = std::min({tr.n_nodes, max_n + 1, ds.pending + 1});
+        n = (g_.exl3 ? exl3_tree_rows(tr, rows) : rows) - 1;
         for (int i = 0; i < n; ++i) {
             ids[i] = tr.tokens[i + 1];
             conf[i] = 2.0f;

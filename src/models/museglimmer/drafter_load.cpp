@@ -43,6 +43,8 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
     }
+    if (pack_.geo.exl3 && mapped_.count(name))
+        return reinterpret_cast<const uint16_t*>(matrix_data(*t, reads, file, true, err));
     void* p = device_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
@@ -82,8 +84,16 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             !mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, err) || !mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, err) ||
             !mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, err))
             return false;
-        if (!(L.conv_a = bf16_as_stored(b + "attn_conv.weight", dyn, E, reads, file, err)) ||
-            !(L.conv_f = bf16_as_stored(b + "ffn_conv.weight", dyn, E, reads, file, err)) ||
+        const auto conv = [&](const std::string& base, Mat& m) {
+            const auto* t = pack_.find(base + ".weight");
+            if (g.exl3 && t && exl3_type(t->type)) return mat(base, dyn, E, reads, file, m, err);
+            m.type = kTypeBF16;
+            m.K = E;
+            m.rows = dyn;
+            m.w = reinterpret_cast<const uint8_t*>(bf16_as_stored(base + ".weight", dyn, E, reads, file, err));
+            return m.w != nullptr;
+        };
+        if (!conv(b + "attn_conv", L.conv_a) || !conv(b + "ffn_conv", L.conv_f) ||
             !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
             !(L.q_norm = f32_of_bf16(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)) ||
             !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))

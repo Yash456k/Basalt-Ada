@@ -4,6 +4,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
@@ -73,7 +74,7 @@ public:
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"nvfp4-int8", true}, {"zha", true}}; }
     bool kv_resident_host() const override { return true; }
     bool kv_resident_auto() const override { return true; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
@@ -81,7 +82,16 @@ public:
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
         return o.kv == "zha" ? 0 : draft_block(o.model, true);
     }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue&, model::FlagArgs&,
+                    program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::prompt_int8) return false;
+        o.prompt_int8 = true;
+        return true;
+    }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.prompt_int8)
+            o.lossy.push_back({"--prompt-int8", "--prompt-int8 uses approximate EXL3 prompt projections. This can change later answers."});
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         if (!o.ablate_file.empty()) {
             uint64_t bytes = 0;

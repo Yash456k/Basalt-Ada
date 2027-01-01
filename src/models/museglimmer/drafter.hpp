@@ -2,14 +2,13 @@
 // release: tools/convert/checkpoint_museglimmer_drafter.py) on the main card beside the model.
 //
 // Its context: the residual after each of the model's layers 1, 13, 25, 37 and 49 (the taps), per row, projected by that
-// layer's block of the feature projection as the layer ends (fc.J, NVFP4) and summed, then normed (hidden_norm) and, per
+// layer's block of the feature projection as the layer ends (fc.J) and summed, then normed (hidden_norm) and, per
 // drafter layer, keyed (k, k_norm, RoPE) and valued (v) into the session's ring of that layer at the row's position. Every
 // row a window reads is committed (a rejected draft's row sits at a position the next block writes before it attends),
 // and every prompt chunk but those no block can reach (draft_reaches, note_skip).
 // A draft: one block of `block` rows at positions pos .. pos + block - 1, the anchor (the token at pos) then the mask
-// token, each the model's NVFP4 embedding row without the model's embedding norm (the drafter was trained on the plain
-// rows); the five layers (spec/dflash2_block.hpp: the shared passes, the products here on the window gemm, NVFP4 as
-// released and the convolutions' BF16 kernel projections); rows 1 .. block - 1 normed (norm) and scored by the model's
+// token. Both use unnormalized input embeddings. The five assistant layers share the DFlash-2 block passes.
+// Rows 1 .. block - 1 are normed and scored by the target's
 // head (its plain rows, before the multiplier and softcap, as the release scores candidates); the selector's walk through
 // each row's best candidates picks the drafts, each with its chance. The model checks every draft: drafts change only the speed.
 #pragma once
@@ -32,8 +31,8 @@
 namespace basalt::models::museglimmer {
 
 struct DraftLayer {
-    Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
-    const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
+    Mat q, k, v, o, gate, up, down;
+    Mat conv_a, conv_f;  ///< BF16 or EXL3 [4 E / group][E] convolution projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
@@ -78,6 +77,24 @@ constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::Dra
 /// is kept about a third of the time), so the softer scores spend the tree's nodes on alternatives near the root more and
 /// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
 constexpr float kTreeTemp = 1.0f / 0.6f;
+
+// The dense kernels process groups of eight. Each node advances generation
+// only if the entire path to it is correct. Keep the second group when it
+// contributes enough expected tokens to pay for the extra work.
+inline int exl3_tree_rows(const kernels::DraftTree& tree, int available) {
+    constexpr int full = 16, group = 8;
+    constexpr float min_extra = 1.15f;
+    if (available != full) return available;
+    float reach[full] = {1.f};
+    float extra = 0.f;
+    for (int i = 1; i < full; ++i) {
+        const int parent = tree.parent[i];
+        if (parent < 0 || parent >= i) return 1;
+        reach[i] = reach[parent] * tree.edge_p[i];
+        if (i >= group) extra += reach[i];
+    }
+    return extra < min_extra ? group : full;
+}
 
 struct DraftState {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
@@ -187,17 +204,32 @@ struct DraftOps {
     }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    // Only the assistant's block projections use signed INT8 operands.
+    // Prompt taps, context commits and both output heads keep their precision.
+    bool use_i8(const Mat& m, int rows) const {
+        return g.exl3 && m.exl3() && !m.resident.data && rows > 0 && rows <= 16 && m.rows % 128 == 0 &&
+               (m.K == 4096 || m.K == 6656 || m.K == 19968);
+    }
+    void proposal(const Mat& m, const void* input, float* output, int rows) {
+        if (use_i8(m, rows)) {
+            exl3_draft_product(m.type, m.exl3_weight(s), input, output, rows, (int) m.K, (int) m.rows, ws.partial, s);
+            return;
+        }
+        native_product(m, input, output, rows, ws, s);
+    }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
+            const Mat& m = k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f;
+            if (m.exl3()) return proposal(m, a, y, R);
             c.fmt = kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
-            c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+            c.m[0] = {m.w, dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            if (m.native()) return native_product(m, a, y, R, ws, s);
+            if (m.native()) return proposal(m, a, y, R);
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
@@ -207,9 +239,9 @@ struct DraftOps {
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         if (L.q.native()) {
-            native_product(L.q, a, q, R, ws, s);
-            native_product(L.k, a, k, R, ws, s);
-            return native_product(L.v, a, v, R, ws, s);
+            proposal(L.q, a, q, R);
+            proposal(L.k, a, k, R);
+            return proposal(L.v, a, v, R);
         }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -222,6 +254,12 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (hbuf && use_i8(L.gate, R) && !L.gate.transfer && !L.up.transfer &&
+            L.gate.type == L.up.type && L.gate.K == L.up.K && L.gate.rows == L.up.rows) {
+            exl3_draft_product(L.gate.type, L.gate.w, a, ws.partial, R, (int) L.gate.K, (int) L.gate.rows,
+                               ws.partial + 2 * R * L.gate.rows, s, L.up.w, hbuf);
+            return;
+        }
         if (L.gate.native()) return native_swiglu(L.gate, L.up, a, hbuf, h, R, ws, s);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;

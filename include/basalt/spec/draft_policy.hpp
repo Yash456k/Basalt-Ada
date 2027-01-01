@@ -45,8 +45,9 @@ public:
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
     /// `stabilize_width` favors the last measured size in near ties between neural windows of up to four rows.
+    /// Disabling `probe_plain` keeps drafting while still measuring window lengths and lookup decisions.
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
-                         bool stabilize_width = false);
+                         bool stabilize_width = false, bool probe_plain = true);
 
     struct Pick {
         bool lookup = false;
@@ -115,6 +116,7 @@ private:
     double margin_;
     bool timed_;
     bool stabilize_width_;
+    bool probe_plain_;
     std::array<double, kMaxT + 1> shape_{};
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it

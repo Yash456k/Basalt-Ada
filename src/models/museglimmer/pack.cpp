@@ -1,5 +1,6 @@
 // src/models/museglimmer/pack.cpp - reads the Muse Glimmer pack's meta section.
 #include "models/museglimmer/pack.hpp"
+#include "basalt/models/museglimmer/exl3.hpp"
 
 #include "models/museglimmer/model.hpp"
 
@@ -135,6 +136,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     };
     Geometry& g = p.geo;
     if (const Json* native = kv->get("museglimmer.native_gguf")) g.native = native->b;
+    if (const Json* exl3 = kv->get("museglimmer.native_exl3")) g.exl3 = exl3->b;
+    if (g.exl3 && !g.native) {
+        err = path + ": EXL3 requires separate projections";
+        return false;
+    }
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
     g.n_ff = (int) num("feed_forward_length");
@@ -265,7 +271,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             else
                 has_stq_w16 = true;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const Json* offset = t.get("offset");
+        if (!offset || !offset->is_number() || offset->u64() > sec->bytes || r.bytes > sec->bytes - offset->u64() ||
+            (g.exl3 && offset->u64() % 4) || (exl3_type(r.type) && !g.exl3)) {
+            err = path + ": invalid section extent, alignment or type for " + name;
+            return false;
+        }
+        r.offset = sec->offset + offset->u64();
         p.tensors.emplace(name, std::move(r));
     }
     if (!text_table(p, err)) {

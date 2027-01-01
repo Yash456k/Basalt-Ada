@@ -18,11 +18,25 @@ Shared::~Shared() {
 
 namespace {
 
+// Single-session EXL3 never prefills beside a window and never parks its
+// prompt storage for images. Decode can borrow this space between prompts.
+// The counter and the real allocator make the same choices, with standalone
+// allocations for anything that does not fit.
+struct PromptLoan {
+    size_t bytes = 0, at = 0;
+    bool take(size_t n) {
+        const size_t span = (std::max<size_t>(n, 256) + 255) & ~size_t(255);
+        if (span > bytes - at) return false;
+        at += span;
+        return true;
+    }
+};
+
 // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
 // Shared::init allocates and what attach_bytes counts. Only the main window runs the head.
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
-                bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false) {
+                bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false, bool borrow = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
@@ -45,7 +59,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
     const int64_t B = main ? (blog ? R : kRows) : 0;
     const int64_t attn = std::max<int64_t>(attn_scratch_floats(kRows, g.n_head, g.hd), g.hierarchical && has_stq ? R * qd : 0);   // (attn_rows' groups)
-    const int64_t hraw = main && !reuse ? R * g.vocab_rows() : 0;
+    // The EXL3 target writes compact, softcapped logits directly. Only the draft
+    // needs raw logits, for at most one neural block on its single session.
+    const int64_t hrows = g.exl3 ? (drafts ? B : 0) : R;
+    const int64_t hraw = main && !reuse ? hrows * g.vocab_rows() : 0;
     float* battn = nullptr;
     if (main && !split) {
         // One buffer for three uses that follow each other: the layers' attention, the drafter block's, and the head's raw
@@ -69,11 +86,11 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
+    if (g.exl3) s.ws.partial_floats = std::max(s.ws.partial_floats, exl3_work_floats(g, R));
     s.ws.tickets_n *= (size_t) groups;
     if (s.ws.partial_floats) s.ws.partial = f((int64_t) s.ws.partial_floats);
-    if (s.ws.tickets_n) {
-        s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
-    }
+    // The split-K tickets stay zero between passes. Prompt work must not touch them.
+    if (s.ws.tickets_n && !borrow) s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     if (has_stq) {
         const int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
         const int64_t max_out = std::max<int64_t>(E, std::max<int64_t>(g.n_ff, QG));
@@ -123,15 +140,23 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     };
     const int slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0);
     const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
+    const bool bounded = kv_host_vmm && bounded_host_kv(g, kv);
+    const int64_t stage_cells = kv_host_vmm && !bounded ? context : 0;
+    const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
+    const size_t prompt_bytes = PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split);
+    sum += core::cuda_malloc_bytes(prompt_bytes);
     {
+        const bool borrow = g.exl3 && sessions == 1 && (!kv_host_vmm || bounded) && !split;
+        const size_t row_bytes = size_t(prompt_chunk(g)) * g.n_embd * sizeof(float);
+        const size_t reserved = bounded ? row_bytes + 2 * std::max(row_bytes, min_stage_bytes) : 0;
+        PromptLoan loan{borrow && prompt_bytes > reserved ? prompt_bytes - reserved : 0};
+        const auto plan = [&](size_t n) -> void* { return loan.take(n) ? mark : count(n); };
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.has_stq, pack.mx8,
-                   kv_stage, slots, text_split, split);
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, plan, Shared::Role::Main, use_draft, pack.has_stq, pack.mx8,
+                   kv_stage, slots, text_split, split, borrow);
+        if (borrow && s.ws.tickets_n) count(s.ws.tickets_n * 4);
         if (sessions > 1) lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.has_stq, pack.mx8, 0, 0, false, split);
     }
-    const int64_t stage_cells = kv_host_vmm ? context : 0;
-    const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -172,13 +197,32 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const int alloc_slots = alias ? 0 : n_slots;
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
-    lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
-               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split());
+    const bool bounded = m.kv_host_vmm() && bounded_host_kv(m.geo(), m.kv_type());
+    const bool borrow = main && m.geo().exl3 && m.sessions() == 1 && (!m.kv_host_vmm() || bounded) && !m.cut().split();
+    if (borrow && !prompt.init(m, err)) return false;
+    auto spare = borrow ? prompt.vision_scratch() : std::span<uint8_t>{};
+    if (borrow && bounded) {
+        const auto* after = static_cast<const uint8_t*>(prompt.stage_v()) + prompt.stage_bytes();
+        spare = spare.subspan(size_t(after - spare.data()));
+    }
+    PromptLoan loan{spare.size()};
+    const auto storage = [&](size_t bytes) -> void* {
+        const size_t start = loan.at;
+        if (loan.take(bytes)) return spare.data() + start;
+        return a(bytes);
+    };
+    lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, storage, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
+               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), borrow);
+    if (borrow && ws.tickets_n) ws.tickets = static_cast<int32_t*>(a(ws.tickets_n * 4));
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
-        kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
+        kv_cap_bytes = (size_t) host_stage_cells(m.geo(), m.context(), m.kv_type()) * cell_b;
+        kv_alias_stride = (kv_cap_bytes + 255) & ~(size_t) 255;
         kv_stage_slots = n_slots;
-        kv_cap_bytes = (size_t) m.context() * cell_b;
+        if (borrow && kv_cap_bytes + (n_slots - 1) * kv_alias_stride > prompt.stage_bytes()) {
+            err = "insufficient prompt scratch for global KV staging";
+            return false;
+        }
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
@@ -198,7 +242,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
         return false;
     }
     if (!main) return true;
-    if (!prompt.init(m, err)) return false;
+    if (!borrow && !prompt.init(m, err)) return false;
     if (!hraw) {
         if (!prompt.stage_v() || prompt.stage_bytes() < (size_t) R * m.geo().vocab_rows() * sizeof(float)) {
             err = "the prompt plane cannot hold the split head";

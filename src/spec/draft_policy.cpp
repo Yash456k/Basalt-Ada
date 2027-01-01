@@ -51,8 +51,9 @@ constexpr double kPlainSure = 1.5;
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), stabilize_width_(timed && stabilize_width) {
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width, bool probe_plain)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), stabilize_width_(timed && stabilize_width),
+      probe_plain_(probe_plain) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -342,7 +343,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
 }
 
 bool DraftPolicy::draft_next() {
-    if (!timed_) return true;
+    if (!timed_ || !probe_plain_) return true;
     ++regime_round_;
     if (left_ > 0) {
         --left_;

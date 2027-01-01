@@ -11,15 +11,15 @@
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -28,6 +28,7 @@ namespace bk = basalt::kernels;
 
 // What a launch reads: the decode rows at their own positions in their segments' caches, `out` the scratch
 struct MmaArgs {
+    int first_chunk = 0, first_key = 0;
     const float* q = nullptr;
     const int32_t* pos = nullptr;
     LayerShape sh;
@@ -39,7 +40,7 @@ struct MmaArgs {
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 constexpr int kDecKeys = 16;               // keys a tile
@@ -71,7 +72,8 @@ struct RawLayout {
     using C = Cfg<RG, kKeys>;
     static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
     static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
-    static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes, kStage = kFrag ? C::kRawF : C::kRaw;
+    enum : int { kCodes = kFrag ? C::kRawCodesF : C::kRawCodes };
+    static constexpr int kStage = kFrag ? C::kRawF : C::kRaw;
     static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
 };
 
@@ -137,7 +139,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union [kmin, kmax] staged
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
-    const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    const int h = blockIdx.y % sh.n_kv;
+    const int ch = blockIdx.x + (KF == int(KvType::N4) ? a.first_chunk : 0);
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
@@ -173,7 +176,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
     const bool prefix = !tt || kmax < tt[0];
     const auto cell_of = [&](int key) {
-        const int64_t cell = prefix ? key : tree_cell(tt, key);
+        const int64_t cell = (prefix ? key : tree_cell(tt, key)) - (KF == int(KvType::N4) ? a.first_key : 0);
         // A wrap implies that cap fits in the position's 32 bits too.
         return cell < cache.cap ? cell : (int64_t) ((unsigned) cell % (unsigned) cache.cap);
     };
@@ -453,7 +456,55 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
 void check_shape(const LayerShape& sh) {
     const int G = sh.n_kv > 0 ? sh.n_head / sh.n_kv : 0;
     if (sh.hd != HD || G < 1 || sh.n_head % sh.n_kv || G > kMaxGroup || (G & (G - 1)) || sh.rot < 0 || sh.rot > sh.hd / 2)
-        throw std::invalid_argument("museglimmer attention: unsupported shape");
+        basalt::throw_invalid("museglimmer attention: unsupported shape");
+}
+
+// A long host prefix can be larger than the entire idle logit buffer.
+// Split the original chunk grid, preserving the per-position chunk lengths
+// and output indices. The extrema cover every row sharing this graph key.
+// A tree may store its recent keys up to one window past their positions.
+bool stage_chunks(const Attn& d, MmaArgs a, int rows, dim3 grid, int rg, cudaStream_t st) {
+    if (!d.host_plane || d.kv_type != KvType::N4 || d.sh.window || d.kv.at.n || d.host_prefix <= 0 ||
+        d.host_limit <= d.host_prefix || d.host_limit > d.kv.c[0].cap) return false;
+    const int64_t cb = kv_cell_bytes(d.kv_type, d.sh.n_kv, HD);
+    const SegKv& src = d.kv.c[0];
+    if (src.cs != cb || src.vcs != cb) return false;
+    const int64_t space = int64_t(d.host_bytes / (2 * cb));
+    const int64_t lo = chunk_len(d.host_prefix + 1), hi = chunk_len(d.host_limit);
+    if (space < kMaxChunks * (hi - lo) + hi + kBatchRows) return false;
+    auto* k = static_cast<uint8_t*>(d.host_plane);
+    auto* v = k + space * cb;
+    a.kv.c[0].k = k;
+    a.kv.c[0].v = v;
+    const int chunks = (int) grid.x;
+    for (int first = 0; first < chunks;) {
+        const int64_t begin = first * lo;
+        if (begin >= d.host_limit) break;
+        const int after = (int) std::min<int64_t>(chunks, (begin + space - kBatchRows) / hi);
+        const int64_t end = std::min(d.host_limit, after * hi + kBatchRows);
+        const int64_t copied = std::min(end, d.host_prefix);
+        if (copied > begin) {
+            const size_t bytes = size_t(copied - begin) * cb;
+            if (cudaMemcpyAsync(k, static_cast<const uint8_t*>(src.k) + begin * cb, bytes, cudaMemcpyDefault, st) != cudaSuccess ||
+                cudaMemcpyAsync(v, static_cast<const uint8_t*>(src.v) + begin * cb, bytes, cudaMemcpyDefault, st) != cudaSuccess)
+                basalt::throw_runtime("museglimmer: cannot read a global attention chunk");
+        }
+        if (end > copied) {
+            StageHostKv tail;
+            tail.k_src = src.k, tail.v_src = src.v, tail.k_dst = k, tail.v_dst = v;
+            tail.pos = d.pos, tail.tree = d.tree, tail.rows = rows, tail.cell_bytes = cb;
+            tail.mode = StageHostMode::Tail;
+            tail.from_cell = std::max(begin, copied), tail.max_cells = end, tail.dst_first = begin;
+            stage_host_kv(tail, st);
+        }
+        a.first_chunk = first;
+        a.first_key = (int) begin;
+        grid.x = (unsigned) (after - first);
+        if (rg > 1) launch<kDecRows>(a, rows, grid, st);
+        else launch<1>(a, rows, grid, st);
+        first = after;
+    }
+    return true;
 }
 
 }  // namespace
@@ -467,8 +518,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
     const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
-    if (rg > 1) launch<kDecRows>(a, rows, grid, st);
-    else launch<1>(a, rows, grid, st);
+    if (!d.host_plane || !stage_chunks(d, a, rows, grid, rg, st)) {
+        if (rg > 1) launch<kDecRows>(a, rows, grid, st);
+        else launch<1>(a, rows, grid, st);
+    }
     check("attn_chunks");
 }
 

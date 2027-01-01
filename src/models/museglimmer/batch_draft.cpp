@@ -15,7 +15,8 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
                            cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const DraftScratch& d = sh_->draft;
-    embed_tokens(m_, tok, R, d.x, s, false);
+    if (g_.exl3) m_.token_rows(R, d.x, s, false, true);
+    else embed_tokens(m_, tok, R, d.x, s, false);
     spec::dflash2::Scratch<float> sc;
     sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
     sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = bpos;
@@ -89,7 +90,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
 // Session i's block after anchors[i], the token at pos[i]; no block (and no drafts) when n[i] < 1, its rings lack the row
 // before pos[i] or the context has no room for a block. Every block offers its B - 1 drafts, capped by the window and the
 // context (the policy picks the window from their chances).
-model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) try {
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
@@ -100,7 +101,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8); the drafts change, never the output.
     constexpr int kBlockStep = 2;
-    const int ask = count == 1 ? dg.block - 1 : *std::max_element(n, n + count);
+    // Keep the full block for wide trees. A short EXL3 request fits the
+    // draft and the verification in one group of eight rows.
+    const int solo_width = g_.exl3 && max_window() <= 8 ? std::min(dg.block, 8) : dg.block;
+    const int ask = count == 1 ? solo_width - 1 : *std::max_element(n, n + count);
     const int B = std::min(dg.block, (std::max(ask, 1) + kBlockStep) / kBlockStep * kBlockStep);
     struct Block {
         int slot, drafts, row;
@@ -135,6 +139,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];
     const bool solo = tree && first.graphs_drafts();
+    if (g_.exl3) {
+        if (act.size() != 1) return {model::Status::Error, "museglimmer: EXL3 needs a single draft session"};
+        m_.stage_token_rows(anchors + act[0].slot, B, s, true);
+    }
     if (solo) first.draft_solo(anchors[act[0].slot], pos[act[0].slot], B);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
@@ -207,6 +215,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         ds.tree_ready = tree;
     }
     return {};
+} catch (const std::exception& e) {
+    return {model::Status::Error, std::string("museglimmer: ") + e.what()};
 }
 
 // The drafter's context of a batch window, inside its graph: every row's tap sum normed and through each drafter layer's k

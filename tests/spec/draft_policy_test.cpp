@@ -293,6 +293,11 @@ int run_draft_policy_test() {
                 before = now;
             }
         };
+        DraftPolicy always(16, 0.03, true, 0.0, false, false);
+        for (int i = 0; i < 128; ++i) {
+            if (!always.draft_next()) { check(false, "disabled plain probing unexpectedly skipped a draft"); break; }
+            always.observe_round(true, true, 16, 3, 10.0);
+        }
         DraftPolicy good(5);
         int d = 0;
         loop(good, 400, 2.0, 9.0, 1 << 30, 0.0, d);   // 0.22 tokens/ms against 0.14

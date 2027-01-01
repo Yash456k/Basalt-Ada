@@ -58,6 +58,7 @@ struct CommonOptions {
     int peer_reserve_for(size_t peer) const {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
+    bool prompt_int8 = false;      ///< --prompt-int8: optional integer projection path during prompt reads
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name: taken by the models that have places for them
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.

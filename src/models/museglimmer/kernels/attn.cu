@@ -294,6 +294,7 @@ __device__ __forceinline__ void stage_host_kv_body(const StageHostKv& s) {
     const uint4* src = static_cast<const uint4*>(blockIdx.y ? s.v_src : s.k_src);
     uint4* dst = static_cast<uint4*>(blockIdx.y ? s.v_dst : s.k_dst);
     const size_t epc = (size_t) (s.cell_bytes / 16);
+    const size_t offset = size_t(s.dst_first) * epc;
     const size_t n4 = (size_t) c1 * epc;
     const size_t stride = (size_t) gridDim.x * blockDim.x;
     size_t i = (size_t) c0 * epc + (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -302,12 +303,12 @@ __device__ __forceinline__ void stage_host_kv_body(const StageHostKv& s) {
         const uint4 a1 = __ldg(src + i + stride);
         const uint4 a2 = __ldg(src + i + 2 * stride);
         const uint4 a3 = __ldg(src + i + 3 * stride);
-        dst[i] = a0;
-        dst[i + stride] = a1;
-        dst[i + 2 * stride] = a2;
-        dst[i + 3 * stride] = a3;
+        dst[i - offset] = a0;
+        dst[i - offset + stride] = a1;
+        dst[i - offset + 2 * stride] = a2;
+        dst[i - offset + 3 * stride] = a3;
     }
-    for (; i < n4; i += stride) dst[i] = __ldg(src + i);
+    for (; i < n4; i += stride) dst[i - offset] = __ldg(src + i);
 }
 
 __global__ void __launch_bounds__(256) stage_host_kv_kernel(StageHostKv s) {
@@ -358,7 +359,8 @@ void tree_compact(const TreeCompact& t, void* stream) {
 
 void stage_host_kv(const StageHostKv& s, void* stream) {
     if (!s.k_src || !s.v_src || !s.k_dst || !s.v_dst || s.cell_bytes <= 0 || s.cell_bytes % 16 != 0 ||
-        ((s.pos || s.tree) && s.rows <= 0))
+        ((s.pos || s.tree) && s.rows <= 0) || s.dst_first < 0 ||
+        (s.dst_first && (s.mode != StageHostMode::Tail || s.from_cell < s.dst_first || (!s.pos && !s.tree))))
         basalt::throw_invalid("museglimmer stage_host_kv: invalid staging parameters");
     const unsigned gx = s.sm_blocks > 0 ? (unsigned) s.sm_blocks
                                         : (s.mode == StageHostMode::Tail ? 32u : s.mode == StageHostMode::Prefix ? 64u : 256u);

@@ -114,7 +114,8 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
         if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n)) &&
             is_layer_proj_weight(name))
             continue;
-        per_layer[(size_t) l] += core::cuda_malloc_bytes(!g.native && t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
+        if (g.exl3 && in_projection_slab(t)) per_layer[(size_t) l] += projection_bytes(t);
+        else per_layer[(size_t) l] += core::cuda_malloc_bytes(!g.native && t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
     }
     return per_layer;
 }
@@ -124,6 +125,7 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
     uint64_t w = 0;
     for (const uint64_t lb : packed_layer_weight_bytes(pack)) w += lb;
     for (const auto& [name, t] : pack.tensors) {
+        if (g.exl3 && name == "token_embd.weight") continue;   // file-backed token rows
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
         const int l = parse_blk_layer(name);
         if (l >= 0 && l < g.n_layers) continue;   // counted in packed_layer_weight_bytes
@@ -136,6 +138,12 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
         w += core::cuda_malloc_bytes(t.bytes);
     }
     if (req.draft && g.draft.layers > 0) w += drafter_card_bytes(pack);
+    if (g.exl3) {
+        // The layout is sized before the mapped subset is chosen. Allow one final page.
+        w += 2 * kMiB;
+        w += core::cuda_malloc_bytes(2ull * g.n_embd * prompt_chunk(g));
+        if (req.draft && g.draft.layers > 0) w += core::cuda_malloc_bytes(2ull * g.n_embd * kRows);
+    }
     w += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     return w;
 }
@@ -198,8 +206,10 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
     const size_t kd = (size_t) g.n_kv * g.hd;
     const size_t min_b = host_vmm_alias_bytes(g, context, kv);
     const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
+    const size_t expanded = bounded_host_kv(g, kv) ? 0 : ((size_t) context * kd + 1) / 2;
     const size_t stage_bytes =
-        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+        std::max({(size_t) prompt_chunk(g) * (size_t) g.n_embd, expanded, min_floats}) * sizeof(float);
+    context = host_stage_cells(g, context, kv);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b <= stage_bytes;

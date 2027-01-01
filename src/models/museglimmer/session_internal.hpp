@@ -49,6 +49,21 @@
 
 namespace basalt::models::museglimmer {
 
+// End capture even if a product or transfer throws before instantiation.
+template<class Body>
+inline bool capture_pass(core::CapturedGraph& graph, cudaStream_t stream, Body&& body, std::string& err) {
+    if (!graph.begin(stream, err)) return false;
+    try {
+        body();
+    } catch (...) {
+        cudaGraph_t abandoned = nullptr;
+        cudaStreamEndCapture(stream, &abandoned);
+        if (abandoned) cudaGraphDestroy(abandoned);
+        throw;
+    }
+    return graph.end(stream, err);
+}
+
 namespace bk = basalt::kernels;
 namespace wg = basalt::kernels::wgemm;
 
@@ -59,8 +74,7 @@ inline int64_t host_stage_bucket(int64_t cells, int64_t max_ctx) {
 }
 
 inline int64_t host_dma_prefix(int64_t min_pos) {
-    constexpr int64_t kGran = 16384;
-    return min_pos > 0 ? (min_pos / kGran) * kGran : 0;
+    return min_pos > 0 ? (min_pos / kHostBucket) * kHostBucket : 0;
 }
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
@@ -223,10 +237,16 @@ public:
     model::Result set_low_memory(bool, int64_t&) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
+    bool probe_plain_rounds() const override { return !g_.exl3 || !m_.has_drafter(); }
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    int greedy_copy_rows(int match, int rows) const override {
+        if (!g_.exl3 || match < 16) return 0;
+        if (rows >= kLookupRows) return kLookupRows;
+        return rows >= 2 * kRows ? 2 * kRows : 0;
+    }
     // A short series can displace a longer exact copy or a full block of neural drafts.
     bool full_series_only() const override { return m_.cut().split(); }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
@@ -245,7 +265,7 @@ public:
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
-    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // row at `pos` or later reads; the ring holds them while the session is within the checkpoint lag of `pos`.
     // session_state.cpp
     size_t running_bytes() const override;
     bool disk_identity_extra(std::string& out) const override;
@@ -255,6 +275,7 @@ public:
     /// The parked cells' format (ConversationKv::format: 3 fp16, 1 E4M3, 4 scaled int8, 5 NVFP4) and a global layer's cell bytes
     int cell_format() const {
         const KvType t = m_.kv_type();
+        if (t == KvType::N4I8) return 7;   // never restore mixed caches with FP16 rings
         if (g_.hierarchical) return 6;   // keep approximate histories separate from ordinary INT8
         return t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
     }
@@ -283,8 +304,8 @@ public:
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
-    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // the rings hold a checkpoint's cells while the session runs within the checkpoint lag (running_state)
+    int64_t checkpoint_lag_rows() const override { return checkpoint_lag(g_); }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
@@ -317,7 +338,7 @@ private:
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
                 SplitGraph* share = nullptr, const int32_t* pos_override = nullptr, float* dacc = nullptr,
-                float* const* tap_out = nullptr, bool do_taps = true);
+                float* const* tap_out = nullptr, bool do_taps = true, float* pending_head = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);

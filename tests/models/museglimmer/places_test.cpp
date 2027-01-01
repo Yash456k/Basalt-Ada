@@ -2,6 +2,7 @@
 // engine looks it up by, under the names files use; and what a start without one takes. No device.
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
+#include "models/museglimmer/exl3_placement.hpp"
 #include "models/museglimmer/prompt.hpp"
 
 #include <cstdio>
@@ -17,10 +18,52 @@ int main() {
         std::printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
         failures += ok ? 0 : 1;
     };
+    {
+        std::vector<Exl3Transfer> tiles(6, Exl3Transfer{3072, 256, 10});
+        const auto boundary = exl3_layout(tiles, 10240);
+        check(boundary.slot == 2048 && boundary.bytes == 10240, "two reusable slots and one suffix per matrix");
+        check(exl3_layout(tiles, 10239).slot == 2304, "a partial output pair stays whole");
+        check(!exl3_layout(tiles, 8191).slot && !exl3_layout(tiles, 6 * 3072).slot,
+              "fall back when too small or already resident");
+        tiles[0].pair = 0;
+        check(!exl3_layout(tiles, 10240).slot, "invalid projection has no plan");
+
+        tiles.clear();
+        for (int i = 0; i < 25; ++i) {
+            const uint64_t pair = 2ull * 19968 * (3 + i % 4);
+            tiles.push_back({pair * 208 + 2 * (19968 + 6656), pair, 208});
+        }
+        const uint64_t budget = 480ull << 20;
+        const auto plan = exl3_layout(tiles, budget);
+        uint64_t total = Exl3Layout::slots * plan.slot;
+        bool whole = true;
+        for (const auto& m : tiles) {
+            const auto part = m.prefix(plan.slot);
+            whole &= part > 0 && part <= plan.slot && part % m.pair == 0 && part < m.bytes;
+            total += m.bytes - part;
+        }
+        check(whole && total == plan.bytes && basalt::core::cuda_malloc_bytes(total) <= budget,
+              "mixed bit widths fit with all scale vectors retained");
+    }
     Pack pack;
     Geometry& g = pack.geo;
     g.n_layers = 3, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968, g.n_head = 32, g.n_kv = 2, g.hd = 128, g.window = 2048;
     g.swa = std::vector<bool>(3, true);
+    {
+        Pack exl;
+        exl.geo = g;
+        exl.geo.native = exl.geo.exl3 = true;
+        basalt::model::LoadRequest request;
+        const auto weights = packed_card_weight_bytes(exl, request, 4096);
+        auto& table = exl.tensors["token_embd.weight"];
+        table.name = "token_embd.weight";
+        table.type = kTypeBF16;
+        table.bytes = 2ull * g.n_vocab * g.n_embd;
+        check(packed_card_weight_bytes(exl, request, 4096) == weights, "mapped BF16 table consumes no device weights");
+        check(use_prompt_int8(exl.geo, true, true, 256) && !use_prompt_int8(exl.geo, true, false, 256) &&
+              !use_prompt_int8(exl.geo, true, true, 255) && !use_prompt_int8(exl.geo, false, true, 256) &&
+              !use_prompt_int8(g, true, true, kChunk), "only opted-in full non-final EXL3 chunks use INT8");
+    }
     const basalt::adapter::Places p = adapter_places(g);
     check((int) p.list.size() == g.n_layers * (int) At::kCount + 1, "every layer has its places, the embedding stands after them");
     std::set<std::string> names;

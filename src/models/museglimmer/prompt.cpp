@@ -88,8 +88,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
     } else if (g.native) {
-        gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
-        q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
+        gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F);
+        // swiglu_scaled reads and overwrites just its own gate element with identical row strides.
+        hidden_ = g.exl3 ? gate_ : c.take<float>(C * F);
+        q8_ = c.take<uint8_t>(g.exl3 ? 2 * C * std::max({F, E, qd}) : prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
         ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
     } else if (!has_stq && prompt_i8()) {
         w8_ = c.take<int8_t>(std::max(std::max(F, 2 * qd + 2 * kd) * E, E * std::max(F, qd)));
@@ -134,7 +136,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         stq_ = StqPromptScratch{};
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
-    if (use_draft) {
+    if (use_draft && g.exl3) {
+        dact_ = c.take<uint16_t>(C * E);
+        dacc_ = c.take<float>(C * E);
+        cpos_ = c.take<int32_t>(C * 3);
+    } else if (use_draft) {
         // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
         // card has the next chunk's attention there then, and a later card keeps taps in wb_.
         Carve dead{c.base, qp_at};
@@ -204,14 +210,14 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (m.geo().native) {
+    if (m.geo().native && !m.geo().exl3) {
         mmq_ = std::make_unique<prefill::mmq::Context>();
         if (!mmq_->reserve_fixup()) {
             err = "cannot reserve GGUF prompt MMQ workspace";
             return false;
         }
     }
-    if (use_draft) {
+    if (use_draft && !m.geo().exl3) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
@@ -297,7 +303,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
-    const int64_t cells = m_->kv_host_vmm() ? m_->context() : 0;
+    const int64_t cells = m_->kv_host_vmm() && !bounded_host_kv(m_->geo(), m_->kv_type()) ? m_->context() : 0;
     const size_t min_stage_bytes =
         (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
@@ -361,6 +367,7 @@ void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* op
 
 const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
+    if (tokens && m_->geo().exl3) m_->stage_token_rows(tokens, rows, st);
     if (tokens) std::copy_n(tokens, rows, io_h_);
     for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
     const size_t bytes = (size_t) rows * sizeof(*io_h_);
@@ -406,6 +413,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    if (w.exl3()) return exl3_dense(w.type, w.exl3_weight(st), act, true, y, (int) ld, rows, (int) w.K, (int) w.rows, q8_, st, 1.f, 0.f, w.resident);
     const uint16_t* wb = wb_;
     if (w.type == 30) wb = reinterpret_cast<const uint16_t*>(w.w);
     else if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
@@ -599,7 +607,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int grid = g.hierarchical ? prompt_chunk(g) : ((rows + 7) & ~7);
     const int shift = g.hierarchical ? (int) (pos0 % grid) : 0;
     int32_t* ids = ids_;
-    if (g.native) {
+    if (g.native && !g.exl3) {
         prefill::mmq::iota(ids_, grid + 1, st);
         if (g.hierarchical && shift) {
             prefill::mmq::iota(ids_ + grid, grid + 1, st);
@@ -610,6 +618,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     }
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
+        if (mat.exl3()) {
+            // The final chunk is the one that hands its output to the head.
+            const bool integer = use_prompt_int8(g, m.flags().prompt_int8, kv_only, rows);
+            return exl3_dense(mat.type, mat.exl3_weight(st), x, false, y, (int) ld, rows, (int) mat.K,
+                              (int) mat.rows, q8_, st, 1.f, 0.f, mat.resident, integer);
+        }
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
         float* dst = packed && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {
@@ -633,6 +647,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
     };
     constexpr int kSlice = 2;
+    DownUploads uploads(m, st, l0, l1 - int(cut_last));
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
             const int i = l / kSlice;
@@ -711,6 +726,17 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
             }
         }
+        // A global prefix can be longer than a single pair of output
+        // planes. The two MLP products and their packed input are idle here.
+        if (bounded_host_kv(g, m.kv_type()) && !s.window && m.kv_host_vmm()) {
+            const size_t count = (size_t) prompt_chunk(g);
+            a.stage_k = gate_;
+            a.stage_v = up_;
+            a.stage_bytes = count * F * sizeof(float);
+            a.stage_state = q8_;
+            a.stage_state_bytes = count * std::max<int64_t>({F, E, qd}) * sizeof(uint16_t);
+            a.slice_global = true;
+        }
         if (g.hierarchical && !s.window)
             zha::attend(m.hierarchy()[l], {pos, a.q, s.n_head, 1.f, a.out, nullptr, nullptr, nullptr,
                                            a.gate, a.ld_gate}, rows, st);
@@ -743,7 +769,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mul(w.gate, tmp_, gate_, F);
             mul(w.up, tmp_, up_, F);
             bk::swiglu_scaled(gate_, up_, nullptr, nullptr, hidden_, rows, F, F, st);
-            mul(w.down, hidden_, mlp_, E);
+            mul(uploads.down(w), hidden_, mlp_, E);
+            uploads.consumed(w);
         } else if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
