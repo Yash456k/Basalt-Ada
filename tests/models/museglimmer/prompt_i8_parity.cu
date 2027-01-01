@@ -4,13 +4,13 @@
 // products over that time.  Exit 77 without a GPU.
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/models/museglimmer/prompt_i8.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

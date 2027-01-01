@@ -1,5 +1,6 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
-add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
+add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/exl3.cu
+  src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu src/models/museglimmer/kernels/prompt_i8.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -18,6 +19,10 @@ include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 
 if(BUILD_TESTING)
+  add_executable(museglimmer_exl3_test tests/models/museglimmer/exl3_test.cu)
+  target_link_libraries(museglimmer_exl3_test PRIVATE museglimmer_kernels kernels)
+  basalt_gpu_test(NAME museglimmer_exl3 COMMAND museglimmer_exl3_test)
+  set_tests_properties(museglimmer_exl3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(museglimmer_ablation_test tests/models/museglimmer/ablation_test.cpp)
   target_include_directories(museglimmer_ablation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_ablation_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
