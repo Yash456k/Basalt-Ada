@@ -390,7 +390,8 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     ck(cudaMalloc(&sk, stage_bytes));
     ck(cudaMalloc(&sv, stage_bytes));
     if (stage_cells) ck(cudaMalloc(&state, state_bytes));
-    // Ada expands both planes to FP16 in a single pass, without pipeline state.
+    // The global path can resume the same FP32 accumulators at a tile boundary.
+    a.slice_global = stage_cells >= 32 && !window && !prefetched;
     constexpr bool ada = BASALT_CUDA_CC < 90;
     const bool expand = ada && (window == 0 || cap % 32 == 0) &&
                         stage_bytes >= (size_t) cells * KV * HD * sizeof(__half);
@@ -414,6 +415,17 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         state_fallback_ok = untouched(sk) == !expand && untouched(sv) == !expand;
         state_fallback = down(dout_s, q.size());
     }
+    if (ada && stage_cells == 32) {
+        // With complete state, both the caller's permission and one full key tile are still required.
+        mg::AttnPrompt probe = a;
+        probe.stage_state_bytes = state_bytes;
+        for (bool enabled : {false, true}) {
+            probe.slice_global = enabled;
+            probe.stage_bytes = enabled ? stage_bytes - 1 : stage_bytes;
+            mg::attn_prompt(probe, (int) rows, nullptr);
+            state_fallback_ok = state_fallback_ok && untouched(sk) && untouched(sv);
+        }
+    }
     // At exact capacity, check the chosen path as well as its output.
     ck(cudaMemset(sk, 0x7f, stage_bytes));
     ck(cudaMemset(sv, 0x7f, stage_bytes));
@@ -429,7 +441,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
                         (state_fallback.empty() || std::memcmp(state_fallback.data(), oi.data(), q.size() * sizeof(float)) == 0);
     bool planes_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
     if (ada) {
-        if (!expand) planes_ok = untouched(sk) && untouched(sv);
+        if (!expand && !a.slice_global) planes_ok = untouched(sk) && untouched(sv);
     } else if (stage == Stage::Inline || stage == Stage::DevicePacked) {
         planes_ok = untouched(sk) && untouched(sv);
     } else if (raw) {
@@ -522,6 +534,7 @@ void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells =
     a.kv.k = k, a.kv.v = v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = stride;
     a.stage_k = sk, a.stage_v = sv, a.stage_bytes = stage_bytes;
     a.stage_state = state, a.stage_state_bytes = state_bytes;
+    a.slice_global = stage_cells > 0;
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0));
     ck(cudaEventCreate(&e1));
@@ -573,6 +586,8 @@ int main(int argc, char** argv) {
             prompt_staged_bitwise(c.kt, c.label, 0, 4155, 4096, 59, "other prefetched format", Stage::Inline, 0, true);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short packed host", Stage::HostRaw);
         prompt_staged_bitwise(c.kt, c.label, 0, 4096, 3968, 128, "global, small planes", Stage::Expanded, 256);
+        // Full earlier slabs, then a slab containing the first query, then the short final tail.
+        prompt_staged_bitwise(c.kt, c.label, 0, 4351, 4095, 256, "global, causal boundary", Stage::Expanded, 1024);
         prompt_staged_bitwise(c.kt, c.label, 0, 106496, 106367, 129, "global, exact fit", Stage::Expanded);
         prompt_staged_bitwise(c.kt, c.label, 0, 106625, 106496, 129, "global, second slab", Stage::Expanded, 106496);
         prompt_staged_bitwise(c.kt, c.label, 0, 213121, 212992, 129, "global, third slab", Stage::Expanded, 106496);
@@ -607,6 +622,7 @@ int main(int argc, char** argv) {
     prompt_staged_bitwise(i8, "int8", 2048, 4128, 4063, 65, "ring", Stage::Inline, 0, true);
     prompt_staged_bitwise(i8, "int8", 0, 4155, 4096, 59, "packed device cache", Stage::DevicePacked);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
+    prompt_staged_bitwise(mg::KvType::N4, "nvfp4", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "strided host, partial block", Stage::HostStrided, 256);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);
     if (argc > 1 && std::string(argv[1]) == "--bench")

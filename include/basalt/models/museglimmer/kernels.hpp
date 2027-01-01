@@ -224,6 +224,7 @@ struct AttnPrompt {
     size_t stage_state_bytes = 0;
     bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
     bool prefetched = false;            ///< the host prefix and tail are together in a packed device cache
+    bool slice_global = false;          ///< reuse out and stage_state across complete sets of global key tiles
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
