@@ -620,8 +620,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
         if (mat.exl3()) {
             // The final chunk is the one that hands its output to the head.
-            const bool integer = use_prompt_int8(g, m.flags().prompt_int8, kv_only, rows);
-            return exl3_dense(mat.type, mat.exl3_weight(st), x, false, y, (int) ld, rows, (int) mat.K,
+            const void* weight = mat.exl3_weight(st);
+            const bool integer = use_prompt_int8(g, m.flags().prompt_int8, kv_only, rows) &&
+                                 mat.prompt_int8_compatible(weight, x, y, ld, q8_);
+            return exl3_dense(mat.type, weight, x, false, y, (int) ld, rows, (int) mat.K,
                               (int) mat.rows, q8_, st, 1.f, 0.f, mat.resident, integer);
         }
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;

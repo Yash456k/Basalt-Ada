@@ -54,8 +54,8 @@ const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
 uint64_t place_native(const Pack& pack, bool draft, bool solo, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
                       std::set<std::string>* mapped) {
     if (!pack.geo.native || free <= need) return 0;
-    // Keep an extra loading margin only when a useful device working set remains.
-    need += std::min<uint64_t>(128 * kMiB, (free - need) / 4);
+    // Leave EXL3 room for a device working set on tight cards.
+    need += std::min<uint64_t>(128 * kMiB, pack.geo.exl3 ? (free - need) / 4 : free - need);
     uint64_t pinned = 0;
     const auto take = [&](const TensorRef& t, bool component = false) {
         if ((!component && weights <= free - need) || t.bytes > budget - pinned) return;
@@ -127,10 +127,7 @@ uint64_t place_native(const Pack& pack, bool draft, bool solo, uint64_t free, ui
 uint64_t slot_room(const Geometry& g, int sessions, KvType kv, bool draft) {
     return (uint64_t) std::max(0, sessions - 1) * conv_bytes(g, 256, kv, draft, kRows);
 }
-uint64_t mapped_budget(uint64_t available, uint64_t limit) {
-    const uint64_t room = available > 4 * kGiB ? available - 4 * kGiB : 0;
-    return std::min(room, limit ? limit : 4 * kGiB);
-}
+constexpr char kPinError[] = "insufficient pinned host memory for token staging and KV cache";
 }  // namespace
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -226,9 +223,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             placement.gpu_weights += ablation_bytes;
             const uint64_t need = placement.workspace + placement.reserve + placement.conv +
                                   slot_room(g, req.sessions, kv_, req.draft);
-            const uint64_t budget = mapped_budget(platform::available_memory(), req.resident_budget);
-            const uint64_t pinned = place_native(pack_, req.draft, req.sessions <= 1, free_b0, need, std::min(budget, host_pinnable.value_or(budget)),
-                                                 placement.gpu_weights, &mapped_);
+            const auto budget = native_mapping_budget(g, req, want, kv_, kv_host_vmm_, platform::available_memory(), host_pinnable);
+            if (!budget) return fail(kPinError);
+            const uint64_t pinned = place_native(pack_, req.draft, req.sessions <= 1, free_b0, need, *budget, placement.gpu_weights, &mapped_);
             if (placement.gpu_weights > free_b0 || need > free_b0 - placement.gpu_weights)
                 return fail(std::string(g.exl3 ? "EXL3" : "GGUF") + " weights and context exceed available VRAM and mapped RAM budget");
             placement.map_embd_host = mapped_.count("token_embd.weight") != 0;
@@ -569,6 +566,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
     const char* fmt = g.exl3 ? "EXL3" : g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
+    // Auto starts with device KV. Only now is the number of spilled layers known.
+    if (g.native && kv_auto && host_pinnable &&
+        host_embedding_bytes_ + host_weight_bytes_ + token_pinned_bytes(g) + n_sess * spilled * prefetch_bytes(g, kv_, want) > *host_pinnable)
+        return fail(kPinError);
     if (kv_auto && !kv_host_vmm_)
         basalt::log::info("basalt museglimmer", "host-VMM auto: the whole KV fits, all %d global layers in VRAM", globals);
     else if (kv_auto)
@@ -667,8 +668,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.host.pinned = pl.host_embedding;
     if (g.native) {
         const uint64_t need = pl.workspace + pl.reserve + pl.conv + slot_room(g, req.sessions, kv, drafter);
-        const uint64_t budget = mapped_budget(ask.host_available, req.resident_budget);
-        p.host.pinned = place_native(pack, drafter, req.sessions <= 1, c.free, need, std::min(budget, host_pinnable.value_or(budget)), c.weights, nullptr);
+        const auto budget = native_mapping_budget(g, req, want, kv, kv_host_vmm && !kv_auto, ask.host_available, host_pinnable);
+        p.host.pinned = token_pinned_bytes(g);
+        if (budget) p.host.pinned += place_native(pack, drafter, req.sessions <= 1, c.free, need, *budget, c.weights, nullptr);
     }
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
@@ -724,7 +726,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;
-    p.host.pinned += n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
+    p.host.pinned += n_sess * spilled * prefetch_bytes(g, kv, want);
+    if (g.native && p.why.empty() && ((host_pinnable && p.host.pinned > *host_pinnable) ||
+                                      (ask.host_available && p.host.pinned > ask.host_available)))
+        p.why = std::string("museglimmer: ") + kPinError;
 }
 
 uint64_t drafter_card_bytes(const Pack& pack) {

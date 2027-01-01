@@ -62,7 +62,71 @@ int main() {
         check(packed_card_weight_bytes(exl, request, 4096) == weights, "mapped BF16 table consumes no device weights");
         check(use_prompt_int8(exl.geo, true, true, 256) && !use_prompt_int8(exl.geo, true, false, 256) &&
               !use_prompt_int8(exl.geo, true, true, 255) && !use_prompt_int8(exl.geo, false, true, 256) &&
+              !use_prompt_int8(exl.geo, true, false, 1) && !use_prompt_int8(exl.geo, true, true, 257) &&
               !use_prompt_int8(g, true, true, kChunk), "only opted-in full non-final EXL3 chunks use INT8");
+
+        alignas(16) float buf[16]{};
+        Mat mat;
+        mat.type = 163;
+        mat.K = 6656;
+        mat.rows = 256;
+        const auto eligible = [&] { return mat.prompt_int8_compatible(buf, buf + 4, buf + 8, 8704, buf + 12); };
+        check(eligible() && !mat.prompt_int8_compatible(buf, buf + 1, buf + 8, 8704, buf + 12),
+              "INT8 prompt input must be eight-byte aligned");
+        mat.resident = {buf + 2, 32};
+        check(!eligible(), "INT8 rejects a misaligned resident suffix");
+        mat.resident = {buf, 16};
+        check(!eligible(), "INT8 requires a whole tile pair before the suffix");
+        mat.resident = {buf, 32};
+        mat.type = 168;
+        check(eligible(), "the highest EXL3 rate accepts an aligned suffix");
+        mat.type = 169;
+        check(!eligible(), "INT8 rejects unsupported rates");
+        mat.type = 164;
+        mat.K = 256;
+        check(!eligible(), "a draft-only input width cannot enter prompt INT8");
+        mat.K = 4096;
+        mat.rows = 192;
+        check(!eligible(), "INT8 prompt output needs whole 128-row tiles");
+
+        exl.geo.swa[1] = false;
+        constexpr uint64_t staging = 3ull * 256 * 6656 * 2;
+        constexpr uint64_t cells = 2ull * 144 * 4096;   // one global layer, NVFP4 keys and values
+        constexpr uint64_t required = staging + cells;
+        const auto budget = [&](uint64_t pins) {
+            return native_mapping_budget(exl.geo, request, 4096, KvType::N4I8, true, 8 * kGiB, pins);
+        };
+        check(!budget(required - 1) && budget(required) == 0 && budget(required + 1) == 1,
+              "host KV and three token buffers must fit before any weight can be mapped");
+
+        auto& down = exl.tensors["blk.1.ffn_down.weight"];
+        down.name = "blk.1.ffn_down.weight";
+        down.type = 164;
+        down.shape = {19968, 6656};
+        down.bytes = exl3_bytes(down.type, 19968, 6656);
+        basalt::model::MemoryAsk ask;
+        ask.context = 4096;
+        ask.kv = "nvfp4-int8";
+        ask.host_available = 8 * kGiB;
+        ask.cards.resize(1);
+        ask.cards[0].total = 8 * kGiB;
+        ask.reads->get<PackRead>([&](PackRead& r) { r.pack = exl; r.ok = true; });
+        const auto plan = [&](uint64_t free, uint64_t pins) {
+            ask.cards[0].free = free;
+            ask.host_pinnable = pins;
+            basalt::model::MemoryPlan p;
+            plan_memory(ask, p);
+            return p;
+        };
+        const auto full = plan(8 * kGiB, staging);
+        check(full.why.empty() && full.host.pinned == staging && !plan(8 * kGiB, staging - 1).why.empty(),
+              "device KV still needs pinned token staging when all weights fit");
+        const auto placed = plan_single_card_placement(exl, request, 4096, KvType::N4I8, 8 * kGiB, true, staging);
+        const uint64_t tight = placed.workspace + placed.reserve + placed.conv + placed.gpu_weights - 1;
+        const auto mapped = plan(tight, staging + down.bytes);
+        check(mapped.why.empty() && mapped.host.pinned == staging + down.bytes &&
+              !plan(tight, staging + down.bytes - 1).why.empty(),
+              "the dry run can map a down projection only if its full pin budget remains");
     }
     const basalt::adapter::Places p = adapter_places(g);
     check((int) p.list.size() == g.n_layers * (int) At::kCount + 1, "every layer has its places, the embedding stands after them");

@@ -111,7 +111,7 @@ inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (u
 /// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.mx8` when the embedding is
 /// MXFP8. An 8-bit pack must then hold every text matrix as MXFP8 of the geometry's shape (the gate and up projections
 /// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
-/// tensors: false with the first offender in `err`. Any other pack is left to the loader.
+/// tensors: false with the first offender in `err`. EXL3 packs also exclude STQ tensors (`p.has_stq`).
 bool text_table(Pack& p, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this

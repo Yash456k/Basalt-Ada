@@ -35,9 +35,13 @@ constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
-inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
+constexpr int kNativeChunk = 256;
+inline int prompt_chunk(const Geometry& g) { return g.native ? kNativeChunk : kChunk; }
+constexpr int kTokenSlots = 3;
+inline uint64_t token_stage_bytes(const Geometry& g) { return sizeof(uint16_t) * uint64_t(g.n_embd) * prompt_chunk(g); }
+inline uint64_t token_pinned_bytes(const Geometry& g) { return g.exl3 ? kTokenSlots * token_stage_bytes(g) : 0; }
 inline bool use_prompt_int8(const Geometry& g, bool enabled, bool kv_only, int rows) {
-    return enabled && g.exl3 && kv_only && rows == prompt_chunk(g);
+    return enabled && g.exl3 && kv_only && rows == kNativeChunk;
 }
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
@@ -117,6 +121,14 @@ struct Mat {
     void* transfer = nullptr;
     Exl3Tail resident{};
     const void* exl3_weight(cudaStream_t stream) const;
+    // The FP32 prompt product can use either a resident matrix or a staged prefix.
+    bool prompt_int8_compatible(const void* weight, const float* input, float* output, int64_t ld, const void* scratch) const {
+        return exl3() && (K == 4096 || K == 6656 || K == 19968) && rows > 0 && rows % 128 == 0 && ld >= rows &&
+               resident.first_row >= 0 && resident.first_row <= rows && resident.first_row % 32 == 0 &&
+               bool(resident.data) == (resident.first_row > 0) && weight && input && output && scratch &&
+               uintptr_t(weight) % 16 == 0 && uintptr_t(resident.data) % 16 == 0 &&
+               uintptr_t(input) % 8 == 0 && uintptr_t(scratch) % 8 == 0 && uintptr_t(output) % alignof(float) == 0;
+    }
 };
 
 // A fixed address for each cached projection, including across replays of captured graphs.
@@ -211,6 +223,10 @@ struct SingleCardPlacement {
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable);
+
+/// Pinned RAM left for mapped weights. No value means the mandatory buffers alone exceed the host limit.
+std::optional<uint64_t> native_mapping_budget(const Geometry& g, const model::LoadRequest& req, int64_t want, KvType kv,
+                                              bool host_kv, uint64_t available, std::optional<uint64_t> pinnable);
 
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);
@@ -398,7 +414,6 @@ private:
         uint16_t* pinned = nullptr;
         cudaEvent_t copied = nullptr;
     };
-    static constexpr int kTokenSlots = 3;
     TokenStage token_stages_[kTokenSlots];
     mutable unsigned next_token_stage_ = 0;
     platform::MappedFile token_map_;

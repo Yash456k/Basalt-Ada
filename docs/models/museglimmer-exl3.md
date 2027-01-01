@@ -38,11 +38,11 @@ Branch probabilities guide how much of the tree to verify. The target checks the
 the same token selection rules as plain decode. Use `--spec 0` for plain decode.
 
 `--prompt-int8` is off by default. It uses signed INT8 products for eligible projections in complete
-256-token chunks before the final chunk. For a prompt starting at position zero, 256 tokens use
-the default arithmetic throughout. At 257 tokens the first 256 are eligible. Partial chunks, the
-final chunk and target decode retain their usual arithmetic. They can still produce different
-answers because the earlier tokens changed the cached context. Checkpoint boundaries can affect
-which chunks qualify. Disk caches are separate for the two settings.
+256-token chunks before the final chunk. The CLI reserves the last token for decode. An uninterrupted
+257-token prompt starting at position zero leaves a single, final prefill chunk. At 258 tokens,
+the first 256 are eligible. Partial chunks, the final chunk and target decode retain their usual
+arithmetic. Answers can still change because earlier tokens changed the cached context. Checkpoint
+boundaries can affect which chunks qualify. Disk caches are separate for the two settings.
 
 See [Muse Glimmer precision](../precision/museglimmer.md#exl3-packs) for the distinction between
 target and assistant arithmetic.

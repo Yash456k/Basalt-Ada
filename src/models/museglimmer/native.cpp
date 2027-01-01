@@ -34,11 +34,11 @@ bool MuseGlimmerModel::open_token_rows(const std::string& path, std::string& err
     opt.offset = t->offset;
     opt.bytes = t->bytes;
     opt.shared = true;
-    auto mapping = platform::MappedFile::open_ro(path, &err, opt);
+    auto mapping = platform::MappedFile::open_ro_fd(fd_, path, &err, opt);
     if (!mapping) return false;
     token_map_ = std::move(*mapping);
     const size_t row = sizeof(uint16_t) * g.n_embd;
-    const size_t bytes = row * prompt_chunk(g);
+    const size_t bytes = token_stage_bytes(g);
     token_input_ = static_cast<uint16_t*>(device_buf(bytes));
     if (!token_input_) {
         err = "cannot allocate the EXL3 token input";

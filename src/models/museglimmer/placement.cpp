@@ -53,10 +53,7 @@ bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t ro
 }
 
 uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
-    uint64_t n = 0;
-    for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv, false) * (uint64_t) context;
-    return n;
+    return global_layers(g) * prefetch_bytes(g, kv, context);
 }
 
 }  // namespace
@@ -141,7 +138,7 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
     if (g.exl3) {
         // The layout is sized before the mapped subset is chosen. Allow one final page.
         w += 2 * kMiB;
-        w += core::cuda_malloc_bytes(2ull * g.n_embd * prompt_chunk(g));
+        w += core::cuda_malloc_bytes(token_stage_bytes(g));
         if (req.draft && g.draft.layers > 0) w += core::cuda_malloc_bytes(2ull * g.n_embd * kRows);
     }
     w += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
@@ -154,6 +151,16 @@ void SingleCardPlacement::try_map_embedding(const TensorRef& table, std::optiona
     gpu_weights -= embd_vram;
     host_embedding = table.bytes;
     map_embd_host = true;
+}
+
+std::optional<uint64_t> native_mapping_budget(const Geometry& g, const model::LoadRequest& req, int64_t want, KvType kv,
+                                              bool host_kv, uint64_t available, std::optional<uint64_t> pinnable) {
+    const uint64_t cells = host_kv ? std::max(req.sessions, 1) * conv_host_bytes(g, want, kv) : 0;
+    const uint64_t required = token_pinned_bytes(g) + cells;
+    if ((pinnable && required > *pinnable) || (available && required > available)) return std::nullopt;
+    const uint64_t room = available > required ? available - required : 0;
+    const uint64_t budget = std::min(room > 4 * kGiB ? room - 4 * kGiB : 0, req.resident_budget ? req.resident_budget : 4 * kGiB);
+    return pinnable ? std::min(budget, *pinnable - required) : budget;
 }
 
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale) {

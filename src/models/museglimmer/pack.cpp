@@ -78,6 +78,10 @@ bool stq_layout_header(const std::string& text, std::string& codebook, bool& cod
 
 bool text_table(Pack& p, std::string& err) {
     const Geometry& g = p.geo;
+    if (g.exl3 && p.has_stq) {
+        err = "EXL3 packs cannot contain STQ_PAIR1 tensors";
+        return false;
+    }
     const TensorRef* embd = p.find("token_embd.weight");
     p.mx8 = embd && embd->type == kTypeMxfp8;
     if (!p.mx8) return true;

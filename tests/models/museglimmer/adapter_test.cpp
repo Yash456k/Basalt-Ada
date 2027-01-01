@@ -328,6 +328,13 @@ int main(int argc, char** argv) {
         check(mg::packed_layer_weight_bytes(p)[1] == core::cuda_malloc_bytes(stq_slab.slab_bytes) + layer_misc,
               "packed_layer_weight_bytes uses packed slab for all-STQ layer");
 
+        std::string format_error;
+        p.has_stq = true;
+        check(mg::text_table(p, format_error), "NVFP4 and STQ can share a pack");
+        p.geo.native = p.geo.exl3 = true;
+        check(!mg::text_table(p, format_error) && format_error.find("STQ_PAIR1") != std::string::npos,
+              "an EXL3 pack rejects STQ projections before loading");
+        p.geo.native = p.geo.exl3 = false;
         p.mx8 = true;
         mg::LayerSlab mx_slab;
         check(!mg::make_layer_slab(p, 1, mx_slab), "MXFP8 pack does not use NVFP4/STQ layer slabs");
