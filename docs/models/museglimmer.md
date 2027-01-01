@@ -1,8 +1,6 @@
 # Muse Glimmer 1.5
 
-Meta's Muse Glimmer 1.5 30B (Apache-2.0): text, images and video, with Meta's DFlash 2 drafter. Runs with the same command
-as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality:
-[precision](../precision/museglimmer.md).
+Meta's Muse Glimmer 1.5 30B (Apache-2.0): text, images and video, with Meta's DFlash 2 drafter. Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/museglimmer.md).
 
 ## Pack
 
@@ -13,8 +11,7 @@ tower's included, and `convert.py --verify` checks that ([model file](../model-f
 
 ### STQ packs
 
-On one card you can [use a separate LoRA trained on another quantization](../configuration/adapters.md#using-a-lora-with-another-quantization)
-of the same Muse Glimmer checkpoint.
+On one card you can [use a separate LoRA trained on another quantization](../configuration/adapters.md#using-a-lora-with-another-quantization) of the same Muse Glimmer checkpoint.
 
 Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
 allocation directly from `meta-models/Muse-Glimmer-1.5-30B` BF16 (1.50 to 4.00 bpw, type IDs 192..212 in the `stq`
@@ -57,22 +54,16 @@ against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-pa
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
 
-- **Attention:** 32 query heads, 2 key/value heads of 128. Every fourth layer (3, 7, ..., 51) attends every position with
-  no rotary positions; the other 39 attend a window of 2,048 with NeoX rotary positions. Queries and keys pass a weightless
-  RMS norm, the queries scaled by a learned constant; a sigmoid gate per query channel on the attention's output.
+- **Attention:** 32 query heads, 2 key/value heads of 128. Every fourth layer (3, 7, ..., 51) attends every position with no rotary positions; the other 39 attend a window of 2,048 with NeoX rotary positions. Queries and keys pass a weightless RMS norm, the queries scaled by a learned constant; a sigmoid gate per query channel on the attention's output.
 - **MLP:** SwiGLU, 19,968 wide.
-- **Norms:** centered RMS norms (weight 1 + w) before and after the attention and the MLP; the embedding's rows pass a
-  weightless RMS norm.
+- **Norms:** centered RMS norms (weight 1 + w) before and after the attention and the MLP; the embedding's rows pass a weightless RMS norm.
 - **Head:** 202,048 tokens, softcapped (`20 tanh(x / 20)` after a fixed scale).
 
 ## Arithmetic
 
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
-- **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
-  the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
-  and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's
-  first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
+- **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations; the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms) and merges them, so a row's result does not depend on the rows beside it.
+- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the

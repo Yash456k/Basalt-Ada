@@ -1,7 +1,5 @@
 # Configuration reference
-
-Every setting: server options, engine flags, and the sampling fields. Effects on speed and precision: [running](../running.md),
-[precision](../precision/index.md).
+Every setting: server options, engine flags, and the sampling fields. Effects on speed and precision: [running](../running.md), [precision](../precision/index.md).
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
@@ -9,43 +7,32 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - Pages: [models and the router](models.md), [adapters](adapters.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [frozen tier and reproducible mode](placement.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
 
 ## How settings are given
-
 ```sh
 bin/basalt serve --config basalt_config.json [options]
 bin/basalt serve MODEL.basalt [--python PY] [options]
 ```
 
 - **Server options** (the Python server): model, address, port, slots, vision, logging. `--name value` on the command line.
-- **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
-  on in order and asks the engine which it accepts.
+- **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them on in order and asks the engine which it accepts.
 
-A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line.
-`models` lists the models; `engine` applies to every model that takes it; `server` is shared:
+A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line. `models` lists the models; `engine` applies to every model that takes it; `server` is shared:
 
 ```json
 { "version": 2, "models": [{ "model": "model.basalt", "kv": "int8" }],
   "engine": { "resident-experts": true }, "server": { "port": 8080 } }
 ```
 
-- Where a setting goes in a config file: `server` is the `server` block; `entry or engine` is a model entry or the top-level
-  `engine` block, which sets it for every model whose entry does not set its own; `entry only` is a model entry only.
+- Where a setting goes in a config file: `server` is the `server` block; `entry or engine` is a model entry or the top-level `engine` block, which sets it for every model whose entry does not set its own; `entry only` is a model entry only.
 - **Flash-Next** in the rows below names the `qwen4exp` engine, which also runs Qwen4-35B-A3B: a row for Flash-Next applies to both unless it names a value for one.
-- Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
-  `image-dir`) takes a list. `model` paths are relative to the file.
-- Numbers are strict. An integer flag or config value takes a whole number only: `8k`, `1e9`, `0x10` and `32768.0` are refused
-  with `--X needs an integer within range`. A real-valued flag refuses `nan` and `inf`.
-- [`basalt_config.schema.json`](basalt_config.schema.json) is the file's JSON Schema: the keys of each block and the type of each
-  value, for an editor's completion and checks. The server's own checks of a value stay the server's.
+- Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`, `image-dir`) takes a list. `model` paths are relative to the file.
+- Numbers are strict. An integer flag or config value takes a whole number only: `8k`, `1e9`, `0x10` and `32768.0` are refused with `--X needs an integer within range`. A real-valued flag refuses `nan` and `inf`.
+- [`basalt_config.schema.json`](basalt_config.schema.json) is the file's JSON Schema: the keys of each block and the type of each value, for an editor's completion and checks. The server's own checks of a value stay the server's.
 - A row that names its models (Flash-Next only, DeepSeek only, ...) stops the start in a model entry or on the command line of another model; in the top-level `engine` it is left out for that model, with a start line ([checks at start](models.md#checks-at-start)).
-- Precedence: command line, then config file, then defaults; `--model` and `--alias` do not go with `--config` (its entries name the models).
-  A wrong block or an unknown name stops the start. `api-key` and `api-key-file` cannot be in a file.
-- The defaults are the fastest settings that need no knowledge of the machine. The keys that change output or memory (8,192 context,
-  fp16 KV) are kept for you to set.
+- Precedence: command line, then config file, then defaults; `--model` and `--alias` do not go with `--config` (its entries name the models). A wrong block or an unknown name stops the start. `api-key` and `api-key-file` cannot be in a file.
+- The defaults are the fastest settings that need no knowledge of the machine. The keys that change output or memory (8,192 context, fp16 KV) are kept for you to set.
 
 ## Automatic settings
-
-When left out, the engine picks `peer-exclusive`, `resident` (`resident-budget-gib`), `pool-affinity` and `pool-workers`. A given value
-always wins. It prints one `[server] auto` line, where `ram-experts` is the `resident` amount (the experts held in RAM, not the whole model):
+When left out, the engine picks `peer-exclusive`, `resident` (`resident-budget-gib`), `pool-affinity` and `pool-workers`. A given value always wins. It prints one `[server] auto` line, where `ram-experts` is the `resident` amount (the experts held in RAM, not the whole model):
 
 | Setting | Rule |
 | --- | --- |
@@ -54,22 +41,11 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `pool-affinity` | `auto` |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), less where an eighth of the logical CPUs (at least two) would not stay free; on non-hybrid SMT CPUs, physical worker cores plus half the SMT siblings (leaving at least two logical processors beside the host thread). The first decode windows measure that count against the smaller count (half the E-cores on hybrid, physical worker cores on SMT) and keep the faster of the two (one info line names it; Inkling 2 Mini runs the smaller count unmeasured) |
 
-On WSL2, a guest can expose all CPUs as one class with one thread per core. When at least 12 workers
-fit and the CPU quota does not reduce the count, the automatic pool also measures two thirds of that
-count rounded down. Setting either pool option skips this comparison. Inkling 2 Mini keeps the
-initial count on these guests because its pool does not measure decode batches.
+On WSL2, a guest can expose all CPUs as one class with one thread per core. When at least 12 workers fit and the CPU quota does not reduce the count, the automatic pool also measures two thirds of that count rounded down. Setting either pool option skips this comparison. Inkling 2 Mini keeps the initial count on these guests because its pool does not measure decode batches.
 
-On a hybrid or non-hybrid SMT CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on
-the first decode windows: P-cores minus one plus half vs all E-cores (hybrid, where the second count leaves an eighth
-of the logical CPUs free, at least two, so on a hybrid CPU without SMT it is lower—20 on 8 P-cores and 16 E-cores—but
-never below the first), or physical worker cores vs adding half the SMT siblings (non-hybrid SMT, leaving at least two
-logical processors beside the host thread, clamped by cgroup quota); where the two are equal nothing is measured. It
-keeps the faster of the two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement
-and runs that count. The measurement compares only those two counts and does not try a count between them; on some CPUs
-a count between the two is faster, so it can pay to try a few values of `--pool-workers` with `basalt-bench`.
+On a hybrid or non-hybrid SMT CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode windows: P-cores minus one plus half vs all E-cores (hybrid, where the second count leaves an eighth of the logical CPUs free, at least two, so on a hybrid CPU without SMT it is lower (20 on 8 P-cores and 16 E-cores) but never below the first), or physical worker cores vs adding half the SMT siblings (non-hybrid SMT, leaving at least two logical processors beside the host thread, clamped by cgroup quota); where the two are equal nothing is measured. It keeps the faster of the two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that count. The measurement compares only those two counts and does not try a count between them; on some CPUs a count between the two is faster, so it can pay to try a few values of `--pool-workers` with `basalt-bench`.
 
 ## Server
-
 Command line `--name`; the Where column says which config block takes it.
 
 <!-- flag rows: server engine -->
@@ -131,37 +107,16 @@ Command line `--name`; the Where column says which config block takes it.
 | `tokenizer` | server | directory | `pack/full/tokenizer` | The mock engine's tokenizer (a byte tokenizer if absent). |
 
 ### JSON Schema patterns
+The grammar converter supports a subset of regular expressions, anchored with `^` and `$`; a string field's `pattern` becomes a GBNF rule the model must satisfy. Supported: literal text, `.`, character classes with ranges and negation (`[a-z]`, `[^0-9]`), the shorthand classes `\d` (`[0-9]`), `\D`, `\w` (`[A-Za-z0-9_]`), `\W`, `\s` (the ASCII whitespace: space, tab, LF, VT, FF, CR) and `\S`, groups `(...)` and `(?:...)`, alternation `|`, and the quantifiers `*`, `+`, `?`, `{m,n}` (a trailing `?` is accepted and, the match being anchored, does not change which strings pass). The escapes `\n`, `\t`, `\r`, `\\`, `\"`, `\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character they spell. A shorthand also works inside a class (`[\d]` is `[0-9]`).
 
-The grammar converter supports a subset of regular expressions, anchored with `^` and `$`; a string
-field's `pattern` becomes a GBNF rule the model must satisfy. Supported: literal text, `.`,
-character classes with ranges and negation (`[a-z]`, `[^0-9]`), the shorthand classes `\d` (`[0-9]`),
-`\D`, `\w` (`[A-Za-z0-9_]`), `\W`, `\s` (the ASCII whitespace: space, tab, LF, VT, FF, CR) and `\S`,
-groups `(...)` and `(?:...)`, alternation `|`, and the quantifiers `*`, `+`, `?`, `{m,n}` (a trailing
-`?` is accepted and, the match being anchored, does not change which strings pass). The escapes
-`\n`, `\t`, `\r`, `\\`, `\"`, `\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character
-they spell. A shorthand also works inside a class (`[\d]` is `[0-9]`).
+The pattern matches the decoded string value; the grammar rule matches its JSON encoding. Printable characters appear raw; `"`, `\` and the control characters appear as their JSON escapes (`\"`, `\\`, `\t`, `\n`, `\r`, `\f`, `\b`, and `\u00xx` for the control characters without a short escape). A pattern string therefore always stays inside its quotes and always decodes to valid JSON: `.` and negated classes cannot swallow the closing quote or a separator, and a raw control byte can never appear inside the string.
 
-The pattern matches the decoded string value; the grammar rule matches its JSON encoding. Printable
-characters appear raw; `"`, `\` and the control characters appear as their JSON escapes (`\"`, `\\`,
-`\t`, `\n`, `\r`, `\f`, `\b`, and `\u00xx` for the control characters without a short escape). A
-pattern string therefore always stays inside its quotes and always decodes to valid JSON: `.` and
-negated classes cannot swallow the closing quote or a separator, and a raw control byte can never
-appear inside the string.
+Not supported: the word-boundary assertions `\b` and `\B`, the lookaround forms `(?=`, `(?!`, `(?<=` and `(?<!`, an anchor inside the pattern, an unanchored pattern, and a negated shorthand (`\D`, `\W`, `\S`) inside a character class.
 
-Not supported: the word-boundary assertions `\b` and `\B`, the lookaround forms `(?=`, `(?!`, `(?<=`
-and `(?<!`, an anchor inside the pattern, an unanchored pattern, and a negated shorthand (`\D`, `\W`,
-`\S`) inside a character class.
-
-If the converter meets a pattern outside this subset it accepts any string for that field and logs a
-warning once per grammar (`basalt grammar: warning: unsupported JSON Schema pattern ...`). The request
-can still succeed, so a 200 response is not evidence the pattern was enforced. Validate the result in
-your application if you rely on the pattern.
+If the converter meets a pattern outside this subset it accepts any string for that field and logs a warning once per grammar (`basalt grammar: warning: unsupported JSON Schema pattern ...`). The request can still succeed, so a 200 response is not evidence the pattern was enforced. Validate the result in your application if you rely on the pattern.
 
 ### Allowed tools in Responses requests
-
-`/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`.
-List names and types of function or custom tools declared in the same request. For a tool in a
-namespace, supply its `namespace` alongside its `name`. The server offers only these tools to the model.
+`/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`. List names and types of function or custom tools declared in the same request. For a tool in a namespace, supply its `namespace` alongside its `name`. The server offers only these tools to the model.
 
 ## Model and GPUs
 
@@ -253,16 +208,9 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `max-running` | entry or engine | 1..64 | 1 | The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it. |
 | `kv-pool` | entry or engine | true, `"full"` or a token count | true | A model with a KV pool backs every slot's cells from one pool, each slot reaching the whole `max-context`. `true`: it grows and shrinks with the conversations. A count (`300000`, `"300k"`, `"1M"`): that many tokens of KV held from start, a floor; above it the pool grows and shrinks as with `true`. `"full"`: each of `max-running` slots holds its whole `max-context`, all allocated at start and never trimmed (`max-running` 1 holds one). A floor that does not fit is refused with the largest count that does. |
 
-With `max-running` set, the JSON `/metrics` response gives `engine.batch_slots_asked` and `engine.batch_slots_granted`
-at each start. A solo engine grants one request. In a request pool these figures describe the first replica,
-while `live.slots.total` counts the whole pool.
-In `/v1/status`, `concurrency.serving` is the capacity and `concurrency.requested` is the requested number,
-or the capacity when there is no explicit request.
+With `max-running` set, the JSON `/metrics` response gives `engine.batch_slots_asked` and `engine.batch_slots_granted` at each start. A solo engine grants one request. In a request pool these figures describe the first replica, while `live.slots.total` counts the whole pool. In `/v1/status`, `concurrency.serving` is the capacity and `concurrency.requested` is the requested number, or the capacity when there is no explicit request.
 
-When the engine reports a memory limit, `engine.batch_slots_reason` names it. For `whole_context_slot_does_not_fit`,
-`batch_slots_needed_mib` covers one conversation plus a full-context slot on `batch_slots_cuda` (the start log's CUDA
-index). For `slot_budget` and `slot_allocation_failed` it covers the next slot alone. `batch_slots_free_mib` gives the
-free memory when measured and `batch_slots_kept_mib` the amount set aside in the budget.
+When the engine reports a memory limit, `engine.batch_slots_reason` names it. For `whole_context_slot_does_not_fit`, `batch_slots_needed_mib` covers one conversation plus a full-context slot on `batch_slots_cuda` (the start log's CUDA index). For `slot_budget` and `slot_allocation_failed` it covers the next slot alone. `batch_slots_free_mib` gives the free memory when measured and `batch_slots_kept_mib` the amount set aside in the budget.
 
 ## Stalled requests
 
@@ -344,13 +292,8 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 | `auto`, `concise`, `detailed` | the item's `summary` (one `summary_text` part); no `content` | `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` / `.done`, `response.reasoning_summary_part.done` |
 | omitted, `null`, `none` | the item's `content` (one `reasoning_text` part); `summary` is `[]` | `response.reasoning_text.delta` / `.done` |
 
-The summary channel carries the raw thinking at every level: Basalt does not summarize it. Codex asks for `auto` and
-shows the thinking as its reasoning summary. Clients that read `reasoning_text`, as open-weight servers send it, omit
-`reasoning.summary`. Any other value is refused (400). A reasoning item sent back in `input` reaches the prompt once,
-from its `content`, else Basalt's own `encrypted_content`, else its `summary`.
+The summary channel carries the raw thinking at every level: Basalt does not summarize it. Codex asks for `auto` and shows the thinking as its reasoning summary. Clients that read `reasoning_text`, as open-weight servers send it, omit `reasoning.summary`. Any other value is refused (400). A reasoning item sent back in `input` reaches the prompt once, from its `content`, else Basalt's own `encrypted_content`, else its `summary`.
 
 ## Imported Responses history
 
-`/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history.
-Basalt marks encrypted parts as unavailable without decoding them. An agent message with no readable
-text is skipped. If no readable conversation remains, send the retained history or a new user message.
+`/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history. Basalt marks encrypted parts as unavailable without decoding them. An agent message with no readable text is skipped. If no readable conversation remains, send the retained history or a new user message.
